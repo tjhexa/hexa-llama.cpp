@@ -256,6 +256,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.ai = 0  # idle-load cursor for model metadata
         self._models: list[core.ModelRef] = []
         self._last_log_had_oom = False
+        self._last_log_moe_cache_oom = False
+        self._last_log_mtp_oom = False
+        self._last_log_ngl_blocked = False
 
         self.stack = Adw.ViewStack()
         self.stack.set_vexpand(True)
@@ -505,6 +508,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.set_status("server starting...", "lm-warn")
         self.server_view.set_running(True, url)
         self._last_log_had_oom = False
+        self._last_log_moe_cache_oom = False
+        self._last_log_mtp_oom = False
+        self._last_log_ngl_blocked = False
 
         self.app.job = core.spawn_job(
             cmd, mode="server", label="llama-server", cwd=core.REPO_ROOT,
@@ -518,8 +524,15 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_server_line(self, line: str) -> None:
         text = core.strip_ansi(line)
         low = text.lower()
-        if "out of memory" in low or "unable to allocate" in low:
+        if ("out of memory" in low or "unable to allocate" in low
+                or "cudamalloc failed" in low or "failed to allocate" in low):
             self._last_log_had_oom = True
+        if "moe cache" in low:
+            self._last_log_moe_cache_oom = True
+        if "mtp context" in low or "speculative_init_result" in low:
+            self._last_log_mtp_oom = True
+        if "n_gpu_layers already set by user" in low:
+            self._last_log_ngl_blocked = True
         self.server_view.log.append_line(text)
 
     def _on_server_done(self, code: int) -> None:
@@ -531,9 +544,30 @@ class MainWindow(Adw.ApplicationWindow):
             self.set_status("idle", "")
         else:
             self.server_view.log.line(f"server exited with code {code}", "err")
-            if self._last_log_had_oom:
+            opts = self.last_opts
+            if self._last_log_moe_cache_oom:
+                cache = opts.moe_cache_mib if opts else 0
                 self.server_view.log.line(
-                    "out of VRAM: raise -ncmoe (Server tab), lower -c, or disable the mmproj",
+                    f"MoE expert cache did not fit: lower -moe-cache-mib (currently {cache} MiB) "
+                    f"or raise -ncmoe (currently {opts.ncmoe if opts else '?'})",
+                    "warn",
+                )
+            elif self._last_log_mtp_oom:
+                self.server_view.log.line(
+                    "MTP draft context did not fit: disable MTP draft, lower -c, "
+                    "or lower -moe-cache-mib",
+                    "warn",
+                )
+            elif self._last_log_had_oom:
+                self.server_view.log.line(
+                    "out of VRAM: raise -ncmoe, lower -c, lower -moe-cache-mib, "
+                    "or disable the mmproj",
+                    "warn",
+                )
+            if self._last_log_ngl_blocked:
+                self.server_view.log.line(
+                    "llama.cpp could not auto-fit because -ngl is set explicitly; "
+                    "lower -ngl to free VRAM",
                     "warn",
                 )
             self.set_status(f"server exit {code}", "lm-bad")
