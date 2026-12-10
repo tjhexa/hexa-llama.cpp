@@ -45,6 +45,24 @@ def _field_row(label: str, widget: Gtk.Widget, tooltip: str = "") -> Gtk.Box:
     return row
 
 
+def _combo_value(combo: Gtk.ComboBoxText) -> str:
+    return (combo.get_active_text() or "").strip()
+
+
+def _set_combo_value(combo: Gtk.ComboBoxText, value: str) -> None:
+    model = combo.get_model()
+    if model is not None:
+        for i, row in enumerate(model):
+            if (row[0] or "") == value:
+                combo.set_active(i)
+                return
+    child = combo.get_child()
+    if isinstance(child, Gtk.Entry):
+        child.set_text(value)
+    else:
+        combo.set_active(-1)
+
+
 # --------------------------------------------------------------------------
 # log view
 # --------------------------------------------------------------------------
@@ -164,6 +182,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._load_css()
         self.ai = 0  # idle-load cursor for model metadata
         self._models: list[core.ModelRef] = []
+        self._last_log_had_oom = False
 
         header = Gtk.HeaderBar()
         header.set_show_close_button(True)
@@ -339,15 +358,23 @@ class MainWindow(Gtk.ApplicationWindow):
         log.line(f"$ {core.command_to_shell(cmd)}", "sys")
         self.set_status("server starting...", "lm-warn")
         self.server_view.set_running(True, url)
+        self._last_log_had_oom = False
 
         self.app.job = core.spawn_job(
             cmd, mode="server", label="llama-server", cwd=core.REPO_ROOT,
-            on_line=lambda line: log.append(core.strip_ansi(line)),
+            on_line=lambda line: self._on_server_line(line),
             on_done=self._on_server_done,
             idle_scheduler=idle,
         )
         self._refresh_stop_visibility()
         self.server_view.start_health_probe(url, open_browser=bool(self.cfg.get("open_browser", True)))
+
+    def _on_server_line(self, line: str) -> None:
+        text = core.strip_ansi(line)
+        low = text.lower()
+        if "out of memory" in low or "unable to allocate" in low:
+            self._last_log_had_oom = True
+        self.server_view.log.append(text)
 
     def _on_server_done(self, code: int) -> None:
         self.app.job = None
@@ -358,6 +385,11 @@ class MainWindow(Gtk.ApplicationWindow):
             self.set_status("idle", "")
         else:
             self.server_view.log.line(f"server exited with code {code}", "err")
+            if self._last_log_had_oom:
+                self.server_view.log.line(
+                    "out of VRAM: raise -ncmoe (Server tab), lower -c, or disable the mmproj",
+                    "warn",
+                )
             self.set_status(f"server exit {code}", "lm-bad")
 
     # -- CLI -------------------------------------------------------------
@@ -561,8 +593,13 @@ class ModelsView(Gtk.Box):
         info = core.read_gguf_info(model.path)
         model._info = info  # type: ignore[attr-defined]
         ctx = str(info.context_length) if info.context_length else "-"
-        est = core.estimate_vram_mib(info.size_bytes, info.context_length, info.block_count)
-        self.store.set(it, 1, info.quant, 2, info.size_human, 3, ctx, 4, f"{est / 1024.0:.1f} GiB")
+        size = model.total_size_human if model.is_split else info.size_human
+        est = core.estimate_vram_mib(
+            model.total_size_bytes or info.size_bytes,
+            info.context_length,
+            info.block_count,
+        )
+        self.store.set(it, 1, info.quant, 2, size, 3, ctx, 4, f"{est / 1024.0:.1f} GiB")
         if self._selected_model is model:
             self._show_details(model)
 
@@ -616,6 +653,12 @@ class ModelsView(Gtk.Box):
             f"architecture: {info.architecture or '?'}",
             f"quant       : {info.quant}",
             f"size        : {info.size_human}",
+        ]
+        if model.is_split:
+            lines.append(
+                f"shards      : {model.shard_count} (total {model.total_size_human})"
+            )
+        lines += [
             f"max context : {info.context_length or '?'}",
             f"emb. length : {info.embedding_length or '?'}",
             f"blocks      : {info.block_count or '?'}",
@@ -636,6 +679,16 @@ class ModelsView(Gtk.Box):
         model = self._selected_model
         if model is None:
             raise ValueError("no model selected")
+        # Reuse the tuned Server tab values (ncmoe, fa, ctk/ctv, ...) for this model
+        opts = self.win.server_view._collect_opts(mode)
+        if opts is not None:
+            server_model = opts.model
+            opts.model = model
+            if opts.alias and opts.alias == server_model.stem:
+                opts.alias = ""
+            extra_key = "extra_server_args" if mode == "web" else "extra_cli_args"
+            opts.extra_args = [str(x) for x in (self.win.cfg.get(extra_key) or [])]
+            return opts
         return core.LaunchOptions(
             mode=mode,
             model=model,
@@ -645,7 +698,12 @@ class ModelsView(Gtk.Box):
             host=str(self.win.cfg.get("default_host", "127.0.0.1")),
             port=int(self.win.cfg.get("default_port", 9898) or 9898),
             ngl=int(self.win.cfg.get("default_ngl", 99) or 99),
+            ncmoe=int(self.win.cfg.get("default_ncmoe", 0) or 0),
+            cpu_moe=bool(self.win.cfg.get("default_cpu_moe", False)),
             ctx=int(self.win.cfg.get("default_ctx", 0) or 0),
+            flash_attn=str(self.win.cfg.get("default_flash_attn") or "auto"),
+            ctk=str(self.win.cfg.get("default_ctk") or ""),
+            ctv=str(self.win.cfg.get("default_ctv") or ""),
             alias=str(self.win.cfg.get("alias", "")),
             api_key=str(self.win.cfg.get("api_key", "")),
             use_mmproj=not bool(self.win.cfg.get("skip_mmproj", False)),
@@ -722,8 +780,33 @@ class ServerView(Gtk.Box):
         self.ngl = Gtk.SpinButton.new_with_range(0, 999, 1)
         left.pack_start(_field_row("GPU layers -ngl", self.ngl, "0 = CPU only"), False, False, 0)
 
+        self.ncmoe = Gtk.SpinButton.new_with_range(0, 999, 1)
+        left.pack_start(
+            _field_row("MoE layers on CPU -ncmoe", self.ncmoe, "0 = experts on GPU"),
+            False, False, 0,
+        )
+
+        self.cpu_moe = Gtk.CheckButton(label="All MoE experts on CPU --cpu-moe")
+        left.pack_start(self.cpu_moe, False, False, 0)
+
         self.ctx = Gtk.SpinButton.new_with_range(0, 10_000_000, 512)
         left.pack_start(_field_row("Context -c", self.ctx, "0 = model default"), False, False, 0)
+
+        self.flash_attn = Gtk.ComboBoxText()
+        for item in ("auto", "on", "off"):
+            self.flash_attn.append_text(item)
+        self.flash_attn.set_active(0)
+        left.pack_start(_field_row("Flash attention -fa", self.flash_attn), False, False, 0)
+
+        self.ctk = Gtk.ComboBoxText.new_with_entry()
+        self.ctv = Gtk.ComboBoxText.new_with_entry()
+        for combo in (self.ctk, self.ctv):
+            for item in ("", "f16", "bf16", "q8_0", "q4_0"):
+                combo.append_text(item)
+        self.ctk.set_active(0)
+        self.ctv.set_active(0)
+        left.pack_start(_field_row("KV cache type K -ctk", self.ctk, "empty = default"), False, False, 0)
+        left.pack_start(_field_row("KV cache type V -ctv", self.ctv, "empty = default"), False, False, 0)
 
         self.host = Gtk.Entry()
         left.pack_start(_field_row("Host", self.host), False, False, 0)
@@ -751,9 +834,12 @@ class ServerView(Gtk.Box):
         self.cmd_preview.set_selectable(True)
         self.cmd_preview.get_style_context().add_class("dim-label")
         self.cmd_preview.get_style_context().add_class("lm-mono")
-        for w in (self.ngl, self.ctx, self.host, self.port, self.alias, self.extra):
+        for w in (self.ngl, self.ncmoe, self.ctx, self.host, self.port, self.alias, self.extra):
             w.connect("changed", lambda *_: self._update_preview())
-        self.mmproj.connect("toggled", lambda *_: self._update_preview())
+        for w in (self.cpu_moe, self.mmproj):
+            w.connect("toggled", self._on_moe_toggled)
+        for w in (self.flash_attn, self.ctk, self.ctv):
+            w.connect("changed", lambda *_: self._update_preview())
         left.pack_start(Gtk.Separator(), False, False, 4)
         left.pack_start(self.cmd_preview, False, False, 0)
 
@@ -799,7 +885,12 @@ class ServerView(Gtk.Box):
     def seed_defaults(self) -> None:
         cfg = self.win.cfg
         self.ngl.set_value(int(cfg.get("default_ngl", 99) or 99))
+        self.ncmoe.set_value(int(cfg.get("default_ncmoe", 0) or 0))
+        self.cpu_moe.set_active(bool(cfg.get("default_cpu_moe", False)))
         self.ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
+        _set_combo_value(self.flash_attn, str(cfg.get("default_flash_attn") or "auto"))
+        _set_combo_value(self.ctk, str(cfg.get("default_ctk") or ""))
+        _set_combo_value(self.ctv, str(cfg.get("default_ctv") or ""))
         self.host.set_text(str(cfg.get("default_host", "127.0.0.1")))
         self.port.set_value(int(cfg.get("default_port", 9898) or 9898))
         self.alias.set_text(str(cfg.get("alias", "")))
@@ -825,6 +916,14 @@ class ServerView(Gtk.Box):
                 self.model_combo.set_active(i)
                 return
 
+    def _on_moe_toggled(self, btn: Gtk.ToggleButton) -> None:
+        if btn is self.mmproj:
+            model = self._current_model()
+            info = getattr(model, "_info", None) if model else None
+            if model is not None:
+                self._suggest_ncmoe(model, info)
+        self._update_preview()
+
     def _on_model_changed(self, *_: Any) -> None:
         model = self._current_model()
         if model is None:
@@ -832,9 +931,45 @@ class ServerView(Gtk.Box):
         info = getattr(model, "_info", None)
         if not self.alias.get_text().strip():
             self.alias.set_placeholder_text(model.path.stem)
-        self._update_preview()
         if info and info.context_length:
             self.ctx.set_tooltip_text(f"model max context = {info.context_length}")
+        self._suggest_ncmoe(model, info)
+        self._update_preview()
+
+    def _suggest_ncmoe(self, model: core.ModelRef, info: core.ModelInfo | None) -> None:
+        """Prefill -ncmoe when the MoE model cannot fully fit in free VRAM."""
+        if info is None:
+            info = getattr(model, "_info", None)
+        if info is None:
+            # Header read is cheap; the lazy scan may not have reached this model yet
+            info = core.read_gguf_info(model.path)
+            model._info = info  # type: ignore[attr-defined]
+        if not info.expert_count:
+            return
+        free = core.vram_free_mib()
+        if free <= 0:
+            return
+        n = core.suggest_ncmoe(
+            model.total_size_bytes or info.size_bytes,
+            info.block_count,
+            free,
+            extra_mib=self._mmproj_mib(),
+        )
+        if n <= 0:
+            return
+        self.ncmoe.set_tooltip_text(f"suggested -ncmoe {n} for {free} MiB free VRAM")
+        if int(self.ncmoe.get_value()) == 0:
+            self.ncmoe.set_value(n)
+
+    def _mmproj_mib(self) -> float:
+        """VRAM the attached mmproj projector needs."""
+        model = self._current_model()
+        if model is None or not model.mmproj or not self.mmproj.get_active():
+            return 0.0
+        try:
+            return model.mmproj.stat().st_size / (1024.0 * 1024.0)
+        except OSError:
+            return 0.0
 
     def _current_model(self) -> core.ModelRef | None:
         active = self.model_combo.get_active()
@@ -848,7 +983,12 @@ class ServerView(Gtk.Box):
         self.select_model_path(str(opts.model.path))
         self.mode_combo.set_active(0 if opts.mode == "web" else 1)
         self.ngl.set_value(opts.ngl)
+        self.ncmoe.set_value(opts.ncmoe)
+        self.cpu_moe.set_active(opts.cpu_moe)
         self.ctx.set_value(opts.ctx)
+        _set_combo_value(self.flash_attn, opts.flash_attn or "auto")
+        _set_combo_value(self.ctk, opts.ctk)
+        _set_combo_value(self.ctv, opts.ctv)
         self.host.set_text(opts.host)
         self.port.set_value(opts.port)
         self.alias.set_text(opts.alias)
@@ -870,7 +1010,12 @@ class ServerView(Gtk.Box):
             host=self.host.get_text().strip() or "127.0.0.1",
             port=int(self.port.get_value()),
             ngl=int(self.ngl.get_value()),
+            ncmoe=int(self.ncmoe.get_value()),
+            cpu_moe=self.cpu_moe.get_active(),
             ctx=int(self.ctx.get_value()),
+            flash_attn=_combo_value(self.flash_attn) or "auto",
+            ctk=_combo_value(self.ctk),
+            ctv=_combo_value(self.ctv),
             alias=self.alias.get_text().strip(),
             api_key=self.api_key.get_text().strip(),
             use_mmproj=self.mmproj.get_active(),
@@ -1115,6 +1260,31 @@ class SettingsView(Gtk.Box):
         self.default_ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
         grid.pack_start(_field_row("default_ctx", self.default_ctx), False, False, 0)
 
+        self.default_ncmoe = Gtk.SpinButton.new_with_range(0, 999, 1)
+        self.default_ncmoe.set_value(int(cfg.get("default_ncmoe", 0) or 0))
+        grid.pack_start(_field_row("default_ncmoe", self.default_ncmoe), False, False, 0)
+
+        self.default_cpu_moe = Gtk.CheckButton(label="default_cpu_moe")
+        self.default_cpu_moe.set_active(bool(cfg.get("default_cpu_moe", False)))
+        grid.pack_start(self.default_cpu_moe, False, False, 0)
+
+        self.default_flash_attn = Gtk.ComboBoxText()
+        for item in ("auto", "on", "off"):
+            self.default_flash_attn.append_text(item)
+        self.default_flash_attn.set_active(0)
+        _set_combo_value(self.default_flash_attn, str(cfg.get("default_flash_attn") or "auto"))
+        grid.pack_start(_field_row("default_flash_attn", self.default_flash_attn), False, False, 0)
+
+        self.default_ctk = Gtk.ComboBoxText.new_with_entry()
+        self.default_ctv = Gtk.ComboBoxText.new_with_entry()
+        for combo in (self.default_ctk, self.default_ctv):
+            for item in ("", "f16", "bf16", "q8_0", "q4_0"):
+                combo.append_text(item)
+        _set_combo_value(self.default_ctk, str(cfg.get("default_ctk") or ""))
+        _set_combo_value(self.default_ctv, str(cfg.get("default_ctv") or ""))
+        grid.pack_start(_field_row("default_ctk", self.default_ctk), False, False, 0)
+        grid.pack_start(_field_row("default_ctv", self.default_ctv), False, False, 0)
+
         self.open_browser = Gtk.CheckButton(label="Open browser when server is ready")
         self.open_browser.set_active(bool(cfg.get("open_browser", True)))
         grid.pack_start(self.open_browser, False, False, 0)
@@ -1188,6 +1358,11 @@ class SettingsView(Gtk.Box):
             "default_host": self.default_host.get_text().strip() or "127.0.0.1",
             "default_port": int(self.default_port.get_value()),
             "default_ngl": int(self.default_ngl.get_value()),
+            "default_ncmoe": int(self.default_ncmoe.get_value()),
+            "default_cpu_moe": self.default_cpu_moe.get_active(),
+            "default_flash_attn": _combo_value(self.default_flash_attn) or "auto",
+            "default_ctk": _combo_value(self.default_ctk),
+            "default_ctv": _combo_value(self.default_ctv),
             "default_ctx": int(self.default_ctx.get_value()),
             "open_browser": self.open_browser.get_active(),
             "skip_mmproj": self.skip_mmproj.get_active(),
@@ -1216,6 +1391,12 @@ class SettingsView(Gtk.Box):
         self.default_host.set_text(str(cfg.get("default_host", "127.0.0.1")))
         self.default_port.set_value(int(cfg.get("default_port", 9898) or 9898))
         self.default_ngl.set_value(int(cfg.get("default_ngl", 99) or 99))
+        self.default_ncmoe.set_value(int(cfg.get("default_ncmoe", 0) or 0))
+        self.default_cpu_moe.set_active(bool(cfg.get("default_cpu_moe", False)))
+        self.default_flash_attn.set_active(0)
+        _set_combo_value(self.default_flash_attn, str(cfg.get("default_flash_attn") or "auto"))
+        _set_combo_value(self.default_ctk, str(cfg.get("default_ctk") or ""))
+        _set_combo_value(self.default_ctv, str(cfg.get("default_ctv") or ""))
         self.default_ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
         self.open_browser.set_active(bool(cfg.get("open_browser", True)))
         self.skip_mmproj.set_active(bool(cfg.get("skip_mmproj", False)))

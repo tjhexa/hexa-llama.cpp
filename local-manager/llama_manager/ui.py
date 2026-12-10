@@ -33,7 +33,9 @@ def format_model_row(idx: int, entry: ModelEntry, last: str = "") -> str:
     )
     arch = info.architecture or "?"
     quant = info.quant_hint
-    size = info.size_human
+    size = entry.total_size_human
+    if entry.is_split:
+        size += f" ({entry.shard_count} shards)"
     mm = " +mmproj" if entry.mmproj else ""
     name = info.display_name
     rel = _short_path(entry.path)
@@ -70,6 +72,11 @@ def print_model_details(
     print(f"  architecture : {info.architecture or '?'}")
     print(f"  size label   : {info.size_label or '?'}")
     print(f"  file size    : {info.size_human}")
+    if entry.is_split:
+        print(
+            f"  shards       : {entry.shard_count}"
+            f" (total {entry.total_size_human})"
+        )
     print(f"  quant hint   : {info.quant_hint}")
     print(f"  max context  : {_fmt_ctx(info.context_length)}")
     if info.original_context_length:
@@ -98,9 +105,11 @@ def print_model_details(
         print(f"  metadata err : {info.error}")
     if sysinfo is not None:
         hint = rough_fit_hint(
-            info.size_bytes,
+            entry.total_size_bytes or info.size_bytes,
             ctx_for_hint or info.context_length,
             sysinfo.vram_free_mib,
+            moe=bool(info.expert_count),
+            block_count=info.block_count,
         )
         print(f"  fit hint     : {hint}")
 

@@ -50,7 +50,7 @@ class GgufInfo:
 
     @property
     def size_human(self) -> str:
-        return _human_bytes(self.size_bytes)
+        return human_bytes(self.size_bytes)
 
     @property
     def display_name(self) -> str:
@@ -93,7 +93,7 @@ class GgufInfo:
         return "?"
 
 
-def _human_bytes(n: int) -> str:
+def human_bytes(n: int) -> str:
     val = float(n)
     for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
         if val < 1024.0 or unit == "TiB":

@@ -7,6 +7,7 @@ subprocess streaming and process control. No dependency on llama_manager.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -35,6 +36,8 @@ DEFAULT_REPO_HISTORY = LOCAL_MANAGER_DIR / "history.json"
 BUILD_SCRIPT = LOCAL_MANAGER_DIR / "pull-merge-build.sh"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+# Split GGUF naming: <base>-00001-of-00002.gguf
+SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
 
 def strip_ansi(text: str) -> str:
@@ -196,6 +199,8 @@ class ModelRef:
 
     path: Path
     mmproj: Path | None = None
+    shard_count: int = 1
+    total_size_bytes: int = 0
 
     @property
     def name(self) -> str:
@@ -204,6 +209,14 @@ class ModelRef:
     @property
     def stem(self) -> str:
         return self.path.stem
+
+    @property
+    def is_split(self) -> bool:
+        return self.shard_count > 1
+
+    @property
+    def total_size_human(self) -> str:
+        return human_bytes(self.total_size_bytes or self.path.stat().st_size)
 
 
 def _as_int(v: Any) -> int | None:
@@ -295,14 +308,34 @@ def discover_models(models_dir: Path) -> list[ModelRef]:
     models_dir = Path(models_dir).expanduser()
     if not models_dir.is_dir():
         return []
+    ggufs = sorted(models_dir.rglob("*.gguf"))
     mmproj_by_dir: dict[Path, Path] = {}
-    mains: list[Path] = []
-    for p in sorted(models_dir.rglob("*.gguf")):
+    shards: dict[Path, list[Path]] = {}
+    for p in ggufs:
         if p.name.lower().startswith("mmproj"):
             mmproj_by_dir[p.parent] = p
-        else:
-            mains.append(p)
-    return [ModelRef(path=p, mmproj=mmproj_by_dir.get(p.parent)) for p in mains]
+            continue
+        m = SHARD_RE.search(p.name)
+        if m:
+            shards.setdefault(p.parent / p.name[: m.start()], []).append(p)
+
+    refs: list[ModelRef] = []
+    for p in ggufs:
+        if p.name.lower().startswith("mmproj"):
+            continue
+        m = SHARD_RE.search(p.name)
+        if m and int(m.group(1)) != 1:
+            continue  # later shards load automatically from the first one
+        group = shards.get(p.parent / p.name[: m.start()], [p]) if m else [p]
+        refs.append(
+            ModelRef(
+                path=p,
+                mmproj=mmproj_by_dir.get(p.parent),
+                shard_count=len(group),
+                total_size_bytes=sum(q.stat().st_size for q in group),
+            )
+        )
+    return refs
 
 
 def human_bytes(n: int) -> str:
@@ -323,6 +356,48 @@ def estimate_vram_mib(size_bytes: int, ctx: int | None, block_count: int | None)
     return weights + kv
 
 
+def vram_free_mib(index: int = 0) -> int:
+    """Free VRAM of the given GPU in MiB; 0 when it cannot be read."""
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.free",
+                "--format=csv,noheader,nounits",
+                "-i",
+                str(index),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    try:
+        return int(proc.stdout.strip().splitlines()[0].strip())
+    except (IndexError, ValueError):
+        return 0
+
+
+def suggest_ncmoe(
+    model_size_bytes: int,
+    block_count: int | None,
+    vram_free_mib: int,
+    *,
+    extra_mib: float = 0.0,
+) -> int:
+    """Rough -ncmoe value that moves enough weight to RAM to fit free VRAM."""
+    if vram_free_mib <= 0:
+        return 0
+    model_mib = model_size_bytes / (1024.0 * 1024.0)
+    free_mib = max(0.0, float(vram_free_mib) * 0.90 - extra_mib)
+    if model_mib <= free_mib or free_mib <= 0:
+        return 0
+    layers = max(1, block_count or 40)
+    per_layer = model_mib / layers
+    return max(0, min(layers, int(math.ceil((model_mib - free_mib) / per_layer))))
+
+
 # --------------------------------------------------------------------------
 # command building
 # --------------------------------------------------------------------------
@@ -337,7 +412,12 @@ class LaunchOptions:
     host: str = "127.0.0.1"
     port: int = 9898
     ngl: int = 99
+    ncmoe: int = 0
+    cpu_moe: bool = False
     ctx: int = 0
+    flash_attn: str = "auto"  # auto | on | off
+    ctk: str = ""  # KV cache type K, e.g. f16, q8_0, q4_0
+    ctv: str = ""  # KV cache type V
     alias: str = ""
     api_key: str = ""
     use_mmproj: bool = True
@@ -370,6 +450,8 @@ def build_command(opts: LaunchOptions) -> list[str]:
         ]
         if opts.ctx and opts.ctx > 0:
             cmd += ["-c", str(opts.ctx)]
+        cmd += _moe_args(opts)
+        cmd += _attn_args(opts)
         cmd += ["-a", opts.alias.strip() or opts.model.path.stem]
         if opts.api_key:
             cmd += ["--api-key", opts.api_key]
@@ -381,6 +463,8 @@ def build_command(opts: LaunchOptions) -> list[str]:
     cmd = [str(cli), "-m", model_path, "-ngl", str(opts.ngl)]
     if opts.ctx and opts.ctx > 0:
         cmd += ["-c", str(opts.ctx)]
+    cmd += _moe_args(opts)
+    cmd += _attn_args(opts)
     if want_mmproj:
         cmd += ["-mm", str(mmproj)]
     if "--jinja" not in opts.extra_args and "--no-jinja" not in opts.extra_args:
@@ -390,6 +474,25 @@ def build_command(opts: LaunchOptions) -> list[str]:
 
 def command_to_shell(cmd: list[str]) -> str:
     return " ".join(shlex.quote(c) for c in cmd)
+
+
+def _moe_args(opts: LaunchOptions) -> list[str]:
+    if opts.cpu_moe:
+        return ["--cpu-moe"]
+    if opts.ncmoe > 0:
+        return ["-ncmoe", str(opts.ncmoe)]
+    return []
+
+
+def _attn_args(opts: LaunchOptions) -> list[str]:
+    args: list[str] = []
+    if opts.flash_attn in ("on", "off"):
+        args += ["-fa", opts.flash_attn]
+    if opts.ctk:
+        args += ["-ctk", opts.ctk]
+    if opts.ctv:
+        args += ["-ctv", opts.ctv]
+    return args
 
 
 def find_cli_bin(bin_dir: Path, mmproj: bool, preferred: str = "llama-completion") -> Path | None:

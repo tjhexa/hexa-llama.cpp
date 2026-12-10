@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -154,6 +155,9 @@ def rough_fit_hint(
     model_size_bytes: int,
     ctx: int | None,
     vram_free_mib: int,
+    *,
+    moe: bool = False,
+    block_count: int | None = None,
 ) -> str:
     """Very rough guidance only; not a precise calculator."""
     if vram_free_mib <= 0:
@@ -176,11 +180,36 @@ def rough_fit_hint(
             f" (est ~{need:.0f} MiB vs free {free:.0f} MiB)."
             " Lower -c or use -ctk q8_0."
         )
+    if moe:
+        n = suggest_ncmoe(model_size_bytes, block_count, vram_free_mib)
+        return (
+            f"Weights exceed free VRAM (model ~{model_mib:.0f} MiB,"
+            f" free {free:.0f} MiB). Try -ncmoe {n} to keep MoE experts"
+            " in RAM, or a smaller quant."
+        )
     return (
         f"Likely too large for full GPU offload"
         f" (model ~{model_mib:.0f} MiB, free VRAM {free:.0f} MiB)."
-        " Use lower -ngl, CPU MoE offload, or a smaller quant."
+        " Use lower -ngl or a smaller quant."
     )
+
+
+def suggest_ncmoe(
+    model_size_bytes: int,
+    block_count: int | None,
+    vram_free_mib: int,
+) -> int:
+    """Rough -ncmoe value that moves enough weight to RAM to fit free VRAM."""
+    if vram_free_mib <= 0:
+        return 0
+    model_mib = model_size_bytes / (1024.0 * 1024.0)
+    free_mib = float(vram_free_mib) * 0.90
+    if model_mib <= free_mib:
+        return 0
+    layers = max(1, block_count or 40)
+    per_layer = model_mib / layers
+    n = int(math.ceil((model_mib - free_mib) / per_layer))
+    return max(0, min(layers, n))
 
 
 def port_in_use(host: str, port: int) -> bool:

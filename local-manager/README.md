@@ -31,9 +31,10 @@ python3 -m llama_manager
 2. Recursive scan of `models_dir` for `*.gguf` (skips `mmproj-*` as primary models)
 3. Per-model summary: path, name, arch, quant hint, file size, **max context**, optional mmproj
 4. Details view (`d` / `d2`) with RoPE/YaRN, MoE, layers, rough VRAM fit hint
-5. Choose **web** or **cli**
-6. Tune `-ngl`, `-c`, host/port, API alias, API key, mmproj attach
-7. Remembers last model/mode in `history.json`
+5. Split GGUF support: `model-00001-of-00002.gguf` groups are listed once, with the summed size used for the fit hint
+6. Choose **web** or **cli**
+7. Tune `-ngl`, `-ncmoe` / `--cpu-moe`, `-c`, `-fa`, `-ctk` / `-ctv`, host/port, API alias, API key, mmproj attach
+8. Remembers last model/mode in `history.json`
 
 ## Examples
 
@@ -60,6 +61,14 @@ python3 -m llama_manager
 # Custom port / GPU layers / context
 ./run --model gpt-oss-20b-MXFP4.gguf --mode web \
   --port 9898 --ngl 99 --ctx 8192 --alias gpt-oss -y
+
+# MoE model larger than VRAM: keep the first 22 layers of experts in RAM
+./run --model Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mode web \
+  --ngl 99 --ncmoe 22 --ctx 32768 -y
+
+# Quantized KV cache (needs flash attention)
+./run --model gpt-oss-20b-MXFP4.gguf --mode web \
+  --fa on --ctk q8_0 --ctv q8_0 --ctx 32768 -y
 ```
 
 ## Config
@@ -72,6 +81,10 @@ Edit `config.json` (created from `config.example.json`):
 | `bin_dir` | Where `llama-server` / `llama-completion` live |
 | `default_port` / `default_host` | Web server bind |
 | `default_ngl` | Default GPU layers |
+| `default_ncmoe` | Default MoE layers kept in RAM (`-ncmoe`); `0` = experts on GPU |
+| `default_cpu_moe` | Keep all MoE experts in RAM (`--cpu-moe`) |
+| `default_flash_attn` | `-fa` value: `auto`, `on` or `off` |
+| `default_ctk` / `default_ctv` | KV cache types (`-ctk` / `-ctv`), e.g. `q8_0`; empty = llama.cpp default |
 | `default_ctx` | `0` = let llama.cpp decide / model default |
 | `open_browser` | Auto `xdg-open` when server is up |
 | `api_key` | Optional `--api-key` for `/v1` |
@@ -94,12 +107,12 @@ http://127.0.0.1:9898/v1
 Already partially covered or easy follow-ups:
 
 1. **Presets** - save named profiles (`coding-8k`, `chat-32k`, `cpu-only`) with ngl/ctx/temp/host
-2. **KV cache shortcuts** - menu toggles for `-ctk q8_0 -ctv q8_0`, flash-attn `-fa on`
+2. **KV cache shortcuts** - menu toggles for `-ctk q8_0 -ctv q8_0`, flash-attn `-fa on` (done)
 3. **Better VRAM estimator** - use layer count + head dims from GGUF for KV math
 4. **Multi-GPU helper** - prompt for `-sm` / `-ts` when >1 GPU
 5. **Server status** - detect running server, show `/props`, offer restart/kill by port
 6. **Model filter** - search by name/quant/min-ctx, hide models larger than free VRAM
-7. **Sharded GGUF** - detect `model-00001-of-00002.gguf` groups and load the first shard
+7. **Sharded GGUF** - detect `model-00001-of-00002.gguf` groups and load the first shard (done)
 8. **Download assist** - wrap `llama-server -hf repo:quant` into the menu
 9. **Bench mode** - one-click `llama-bench` on selected model
 10. **OpenAI smoke test** - after web start, `curl /v1/models` + tiny chat completion

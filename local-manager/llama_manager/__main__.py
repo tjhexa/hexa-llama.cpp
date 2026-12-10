@@ -13,7 +13,7 @@ from . import __version__
 from .config import load_config, load_history, save_history
 from .launcher import LaunchOptions, build_command, command_to_shell, record_launch, run_launch
 from .models import discover_models, find_by_path
-from .system_info import collect_system_info
+from .system_info import collect_system_info, suggest_ncmoe
 from .ui import (
     print_header,
     print_model_details,
@@ -76,6 +76,33 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=-1,
         help="Context size (-c). 0=model/default",
+    )
+    parser.add_argument(
+        "--ncmoe",
+        type=int,
+        default=-1,
+        help="Keep MoE expert weights of the first N layers in RAM (-ncmoe)",
+    )
+    parser.add_argument(
+        "--cpu-moe",
+        action="store_true",
+        help="Keep all MoE expert weights in RAM (--cpu-moe)",
+    )
+    parser.add_argument(
+        "--fa",
+        choices=("auto", "on", "off"),
+        default="",
+        help="Flash attention (-fa). Empty keeps config/default",
+    )
+    parser.add_argument(
+        "--ctk",
+        default=None,
+        help="KV cache type for K (-ctk), e.g. f16, q8_0, q4_0",
+    )
+    parser.add_argument(
+        "--ctv",
+        default=None,
+        help="KV cache type for V (-ctv), e.g. f16, q8_0, q4_0",
     )
     parser.add_argument("--alias", default="", help="API model alias (-a)")
     parser.add_argument("--api-key", default="", help="Optional API key")
@@ -180,7 +207,14 @@ def main(argv: list[str] | None = None) -> int:
     host = args.host or str(cfg.get("default_host") or "127.0.0.1")
     port = args.port if args.port >= 0 else int(cfg.get("default_port") or 9898)
     ngl = args.ngl if args.ngl >= 0 else int(cfg.get("default_ngl") or 99)
+    ncmoe = (
+        args.ncmoe if args.ncmoe >= 0 else int(cfg.get("default_ncmoe") or 0)
+    )
+    cpu_moe = args.cpu_moe or bool(cfg.get("default_cpu_moe", False))
+    flash_attn = args.fa or str(cfg.get("default_flash_attn") or "auto")
+    ctk = args.ctk if args.ctk is not None else str(cfg.get("default_ctk") or "")
     ctx = args.ctx if args.ctx >= 0 else int(cfg.get("default_ctx") or 0)
+    ctv = args.ctv if args.ctv is not None else str(cfg.get("default_ctv") or "")
     alias = args.alias or str(cfg.get("alias") or "")
     api_key = args.api_key or str(cfg.get("api_key") or "")
     open_browser = bool(cfg.get("open_browser", True)) and not args.no_browser
@@ -192,6 +226,18 @@ def main(argv: list[str] | None = None) -> int:
         print()
         print("Runtime options (press Enter to keep defaults):")
         ngl = prompt_int("GPU layers -ngl (0=CPU)", ngl, minimum=0)
+        if entry.info.expert_count:
+            suggested = suggest_ncmoe(
+                entry.total_size_bytes or entry.info.size_bytes,
+                entry.info.block_count,
+                sysinfo.vram_free_mib,
+            )
+            ncmoe = prompt_int(
+                "MoE layers on CPU -ncmoe (0=experts on GPU)",
+                ncmoe or suggested,
+                minimum=0,
+                maximum=entry.info.block_count,
+            )
         max_ctx = entry.info.context_length
         ctx = prompt_int(
             "Context -c (0=auto/model default"
@@ -200,6 +246,23 @@ def main(argv: list[str] | None = None) -> int:
             ctx,
             minimum=0,
         )
+        flash_attn = prompt_choice(
+            "Flash attention -fa",
+            {"auto", "on", "off"},
+            flash_attn,
+        )
+        ctk = prompt_str(
+            "KV cache type K -ctk (empty=default, e.g. q8_0)", ctk
+        )
+        ctv = prompt_str(
+            "KV cache type V -ctv (empty=default, e.g. q8_0)", ctv
+        )
+        if ctk or ctv:
+            # Flash attention is required by most non-f16 KV cache types
+            if flash_attn == "off":
+                print("  NOTE: most quantized KV cache types need -fa on")
+            elif flash_attn == "auto":
+                flash_attn = "on"
         if mode == "web":
             host = prompt_str("Host", host)
             port = prompt_int("Port", port, minimum=1, maximum=65535)
@@ -235,7 +298,12 @@ def main(argv: list[str] | None = None) -> int:
         host=host,
         port=port,
         ngl=ngl,
+        ncmoe=ncmoe,
+        cpu_moe=cpu_moe,
         ctx=ctx,
+        flash_attn=flash_attn,
+        ctk=ctk,
+        ctv=ctv,
         alias=alias,
         api_key=api_key,
         open_browser=open_browser,
@@ -249,7 +317,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  mode   : {opts.mode}")
     print(f"  model  : {opts.model.path}")
     print(f"  ngl    : {opts.ngl}")
+    if opts.cpu_moe:
+        print("  moe    : all experts on CPU (--cpu-moe)")
+    elif opts.ncmoe > 0:
+        print(f"  moe    : first {opts.ncmoe} layers on CPU (-ncmoe)")
     print(f"  ctx    : {opts.ctx if opts.ctx else 'auto'}")
+    attn = f"  attn   : -fa {opts.flash_attn}"
+    if opts.ctk or opts.ctv:
+        attn += f"  -ctk {opts.ctk or 'default'}  -ctv {opts.ctv or 'default'}"
+    print(attn)
     if opts.mode == "web":
         print(f"  listen : {opts.host}:{opts.port}")
         print(f"  alias  : {opts.alias or opts.model.path.stem}")

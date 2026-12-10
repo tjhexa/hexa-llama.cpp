@@ -28,7 +28,12 @@ class LaunchOptions:
     host: str = "127.0.0.1"
     port: int = 9898
     ngl: int = 99
+    ncmoe: int = 0
+    cpu_moe: bool = False
     ctx: int = 0
+    flash_attn: str = "auto"  # auto | on | off
+    ctk: str = ""  # KV cache type K, e.g. f16, q8_0, q4_0
+    ctv: str = ""  # KV cache type V
     alias: str = ""
     api_key: str = ""
     open_browser: bool = True
@@ -137,6 +142,8 @@ def build_command(opts: LaunchOptions) -> list[str]:
         ]
         if opts.ctx and opts.ctx > 0:
             cmd.extend(["-c", str(opts.ctx)])
+        cmd.extend(_moe_args(opts))
+        cmd.extend(_attn_args(opts))
         alias = opts.alias.strip() or opts.model.path.stem
         cmd.extend(["-a", alias])
         if opts.api_key:
@@ -157,6 +164,8 @@ def build_command(opts: LaunchOptions) -> list[str]:
     ]
     if opts.ctx and opts.ctx > 0:
         cmd.extend(["-c", str(opts.ctx)])
+    cmd.extend(_moe_args(opts))
+    cmd.extend(_attn_args(opts))
 
     if want_mmproj:
         if _cli_supports_mmproj(bin_path):
@@ -186,6 +195,25 @@ def build_command(opts: LaunchOptions) -> list[str]:
 
     cmd.extend(opts.extra_args)
     return cmd
+
+
+def _moe_args(opts: LaunchOptions) -> list[str]:
+    if opts.cpu_moe:
+        return ["--cpu-moe"]
+    if opts.ncmoe > 0:
+        return ["-ncmoe", str(opts.ncmoe)]
+    return []
+
+
+def _attn_args(opts: LaunchOptions) -> list[str]:
+    args: list[str] = []
+    if opts.flash_attn in ("on", "off"):
+        args.extend(["-fa", opts.flash_attn])
+    if opts.ctk:
+        args.extend(["-ctk", opts.ctk])
+    if opts.ctv:
+        args.extend(["-ctv", opts.ctv])
+    return args
 
 
 def command_to_shell(cmd: list[str]) -> str:
@@ -303,6 +331,10 @@ def record_launch(hist: dict[str, Any], opts: LaunchOptions) -> dict[str, Any]:
             "mode": opts.mode,
             "port": opts.port,
             "ngl": opts.ngl,
+            "ncmoe": opts.ncmoe,
+            "fa": opts.flash_attn,
+            "ctk": opts.ctk,
+            "ctv": opts.ctv,
             "ctx": opts.ctx,
         },
     )

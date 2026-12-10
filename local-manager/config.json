@@ -1,5 +1,5 @@
 {
-  "models_dir": "/home/tjhexa/development/llama.cpp/models",
+  "models_dir": "/media/tjhexa/Acer/models/",
   "bin_dir": "/home/tjhexa/development/llama.cpp/llama.cpp/build/bin",
   "server_bin": "llama-server",
   "cli_bin": "llama-completion",

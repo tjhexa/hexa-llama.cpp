@@ -35,10 +35,10 @@ PYTHONPATH=local-manager-ui python3 -m llama_manager_ui
 
 | Tab | What it does |
 | --- | ----------- |
-| **Models** | Filterable list of `.gguf` files with quant/size/context/est. VRAM. Details pane shows arch, RoPE, MoE, mmproj. Buttons: load into Server tab, launch web, launch CLI, copy path. |
-| **Server** | Launch options (model, mode, `-ngl`, `-c`, host, port, alias, API key, mmproj, extra args) with a live command preview. Start streams logs; health probe flips to **Ready** and enables **Open web UI**. Recent launches are one click away. |
+| **Models** | Filterable list of `.gguf` files with quant/size/context/est. VRAM. Split models (`-00001-of-00002`) are listed once and sized by their total. Details pane shows arch, RoPE, MoE, shard count, mmproj. Buttons: load into Server tab, launch web, launch CLI, copy path. The launch buttons use the current Server tab options (`-ngl`, `-ncmoe`, `-c`, `-fa`, KV types), so tune once there. |
+| **Server** | Launch options (model, mode, `-ngl`, `-ncmoe`, `--cpu-moe`, `-c`, `-fa`, `-ctk`/`-ctv`, host, port, alias, API key, mmproj, extra args) with a live command preview. `-ncmoe` is prefilled from free VRAM when a MoE model does not fit. Start streams logs; health probe flips to **Ready** and enables **Open web UI**. Recent launches are one click away. |
 | **Build** | Controls for `pull-merge-build.sh` (upstream/target branch, CUDA arch, jobs, build dir, `--clean`). Streamed build log, Stop button, or **Open in terminal**. |
-| **Settings** | Edits `config.json`: `models_dir`, `bin_dir`, defaults, browser, extra args. Saved to `local-manager-ui/config.json`. |
+| **Settings** | Edits `config.json`: `models_dir`, `bin_dir`, launch defaults (`default_ngl`, `default_ncmoe`, `default_cpu_moe`, `default_flash_attn`, `default_ctk`, `default_ctv`, `default_ctx`), browser, extra args. Saved to `local-manager-ui/config.json`. |
 
 The header shows the active job with a **Stop** button (sends `SIGTERM` to the
 whole process group) and the current git branch/HEAD. A moon button toggles the
