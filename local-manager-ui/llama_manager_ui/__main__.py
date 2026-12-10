@@ -10,7 +10,7 @@ from pathlib import Path
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="llama-manager-ui",
-        description="GTK3 front-end for local-manager: launch llama.cpp servers and run builds.",
+        description="GTK4/libadwaita front-end for local-manager: launch llama.cpp servers and run builds.",
     )
     parser.add_argument("--config", type=Path, default=None, help="Path to config.json")
     parser.add_argument("--version", action="version", version="llama-manager-ui 1.0.0")
@@ -18,9 +18,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         from .gtk_ui import run
-    except ImportError as exc:
-        print(f"ERROR: GTK3/PyGObject is required: {exc}", file=sys.stderr)
-        print("Install with: sudo apt install python3-gi gir1.2-gtk-3.0", file=sys.stderr)
+    except (ImportError, ValueError) as exc:
+        print(f"ERROR: GTK4/PyGObject/libadwaita is required: {exc}", file=sys.stderr)
+        print(
+            "Install with: sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1",
+            file=sys.stderr,
+        )
         return 1
 
     return run(config_path=args.config)

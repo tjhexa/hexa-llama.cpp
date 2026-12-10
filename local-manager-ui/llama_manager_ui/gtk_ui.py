@@ -1,4 +1,4 @@
-"""GTK3 user interface for local-manager-ui.
+"""GTK4 + libadwaita user interface for local-manager-ui.
 
 Threading model: all subprocess work runs on background threads. Every
 callback that touches a widget is dispatched through GLib.idle_add so only
@@ -7,7 +7,6 @@ the main thread builds UI.
 
 from __future__ import annotations
 
-import html
 import threading
 import time
 from pathlib import Path
@@ -15,8 +14,11 @@ from typing import Any, Callable
 
 import gi
 
-gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk, Pango  # noqa: E402
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Pango", "1.0")
+
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 from . import core  # noqa: E402
 
@@ -28,39 +30,65 @@ def idle(fn: Callable[[], None]) -> None:
     GLib.idle_add(lambda: (fn(), False)[1])
 
 
-def _mono() -> Pango.FontDescription:
-    fd = Pango.FontDescription("monospace 10")
-    return fd
+# --------------------------------------------------------------------------
+# small widget helpers
+# --------------------------------------------------------------------------
+
+def _combo_values(row: Adw.ComboRow) -> str:
+    model = row.get_model()
+    index = row.get_selected()
+    if model is None or index < 0 or index >= model.get_n_items():
+        return ""
+    return model.get_string(index)
 
 
-def _field_row(label: str, widget: Gtk.Widget, tooltip: str = "") -> Gtk.Box:
-    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    lbl = Gtk.Label(label=label, xalign=0.0)
-    lbl.set_size_request(110, -1)
+def _set_combo_values(row: Adw.ComboRow, values: list[str], value: str = "") -> None:
+    row.set_model(Gtk.StringList.new(values))
+    selected = values.index(value) if value in values else 0
+    row.set_selected(selected)
+
+
+def _spin_row(title: str, low: float, high: float, step: float,
+              tooltip: str = "", digits: int = 0) -> Adw.SpinRow:
+    row = Adw.SpinRow.new_with_range(low, high, step)
+    row.set_title(title)
+    row.set_digits(digits)
     if tooltip:
-        lbl.set_tooltip_text(tooltip)
-        widget.set_tooltip_text(tooltip)
-    row.pack_start(lbl, False, False, 0)
-    row.pack_start(widget, True, True, 0)
+        row.set_tooltip_text(tooltip)
     return row
 
 
-def _combo_value(combo: Gtk.ComboBoxText) -> str:
-    return (combo.get_active_text() or "").strip()
+def _switch_row(title: str, tooltip: str = "") -> Adw.SwitchRow:
+    row = Adw.SwitchRow(title=title)
+    if tooltip:
+        row.set_tooltip_text(tooltip)
+    return row
 
 
-def _set_combo_value(combo: Gtk.ComboBoxText, value: str) -> None:
-    model = combo.get_model()
-    if model is not None:
-        for i, row in enumerate(model):
-            if (row[0] or "") == value:
-                combo.set_active(i)
-                return
-    child = combo.get_child()
-    if isinstance(child, Gtk.Entry):
-        child.set_text(value)
-    else:
-        combo.set_active(-1)
+def _entry_row(title: str, tooltip: str = "") -> Adw.EntryRow:
+    row = Adw.EntryRow(title=title)
+    if tooltip:
+        row.set_tooltip_text(tooltip)
+    return row
+
+
+def _add_suggestion_menu(row: Adw.EntryRow, values: list[str]) -> None:
+    """Attach a small menu of common values to a free-text entry row."""
+    popover = Gtk.Popover()
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    box.set_margin_top(6)
+    box.set_margin_bottom(6)
+    for value in values:
+        btn = Gtk.Button(label=value or "(default)")
+        btn.add_css_class("flat")
+        btn.connect("clicked", lambda _b, v=value: (row.set_text(v), popover.popdown()))
+        box.append(btn)
+    popover.set_child(box)
+    menu = Gtk.MenuButton(icon_name="pan-down-symbolic")
+    menu.add_css_class("flat")
+    menu.set_tooltip_text("Preset values")
+    menu.set_popover(popover)
+    row.add_suffix(menu)
 
 
 # --------------------------------------------------------------------------
@@ -68,27 +96,35 @@ def _set_combo_value(combo: Gtk.ComboBoxText, value: str) -> None:
 # --------------------------------------------------------------------------
 
 class LogView(Gtk.Box):
-    def __init__(self) -> None:
+    def __init__(self, title: str = "Log") -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        self.set_border_width(4)
+        self.set_margin_start(6)
+        self.set_margin_end(6)
+        self.set_margin_top(4)
+        self.set_margin_bottom(6)
 
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.title = Gtk.Label(label="log", xalign=0.0)
-        self.title.get_style_context().add_class("dim-label")
-        bar.pack_start(self.title, False, False, 0)
+        self.title = Gtk.Label(label=title, xalign=0.0)
+        self.title.add_css_class("dim-label")
+        self.title.set_hexpand(True)
+        bar.append(self.title)
 
-        self.autoscroll = Gtk.CheckButton(label="auto-scroll")
+        self.autoscroll = Gtk.CheckButton(label="Auto-scroll")
         self.autoscroll.set_active(True)
-        bar.pack_end(self.autoscroll, False, False, 0)
-        copy_btn = Gtk.Button.new_from_icon_name("edit-copy-symbolic", Gtk.IconSize.BUTTON)
+        bar.append(self.autoscroll)
+
+        copy_btn = Gtk.Button(icon_name="edit-copy-symbolic")
+        copy_btn.add_css_class("flat")
         copy_btn.set_tooltip_text("Copy all")
         copy_btn.connect("clicked", self._on_copy)
-        bar.pack_end(copy_btn, False, False, 0)
-        clear_btn = Gtk.Button.new_from_icon_name("edit-clear-symbolic", Gtk.IconSize.BUTTON)
+        bar.append(copy_btn)
+
+        clear_btn = Gtk.Button(icon_name="edit-clear-symbolic")
+        clear_btn.add_css_class("flat")
         clear_btn.set_tooltip_text("Clear")
         clear_btn.connect("clicked", lambda *_: self.clear())
-        bar.pack_end(clear_btn, False, False, 0)
-        self.pack_start(bar, False, False, 0)
+        bar.append(clear_btn)
+        self.append(bar)
 
         self.buffer = Gtk.TextBuffer()
         self.buffer.create_tag("ts", foreground="#888888")
@@ -101,15 +137,19 @@ class LogView(Gtk.Box):
         self.view.set_editable(False)
         self.view.set_cursor_visible(False)
         self.view.set_monospace(True)
-        self.view.override_font(_mono())
         self.view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.view.set_top_margin(6)
+        self.view.set_bottom_margin(6)
+        self.view.set_left_margin(8)
+        self.view.set_right_margin(8)
 
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        scroll.add(self.view)
-        self.pack_start(scroll, True, True, 0)
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.scroll.set_child(self.view)
+        self.scroll.set_vexpand(True)
+        self.append(self.scroll)
 
-    def append(self, text: str, tag: str = "") -> None:
+    def append_line(self, text: str, tag: str = "") -> None:
         end = self.buffer.get_end_iter()
         if tag:
             self.buffer.insert_with_tags_by_name(end, text + "\n", tag)
@@ -120,31 +160,57 @@ class LogView(Gtk.Box):
             cut = self.buffer.get_iter_at_line(self.buffer.get_line_count() - MAX_LOG_LINES)
             self.buffer.delete(start, cut)
         if self.autoscroll.get_active():
-            mark = self.buffer.create_mark(None, self.buffer.get_end_iter(), False)
-            self.view.scroll_mark_onscreen(mark)
-            self.buffer.delete_mark(mark)
+            GLib.idle_add(self._scroll_to_end)
 
     def line(self, text: str, tag: str = "") -> None:
         stamp = time.strftime("%H:%M:%S")
         end = self.buffer.get_end_iter()
         self.buffer.insert_with_tags_by_name(end, f"[{stamp}] ", "ts")
-        self.append(text, tag)
+        self.append_line(text, tag)
 
     def clear(self) -> None:
         self.buffer.set_text("")
 
+    def _scroll_to_end(self) -> bool:
+        adj = self.scroll.get_vadjustment()
+        adj.set_value(adj.get_upper())
+        return False
+
     def _on_copy(self, *_: Any) -> None:
         start, end = self.buffer.get_bounds()
-        cb = Gtk.Clipboard.get_default(self.get_display())
-        cb.set_text(self.buffer.get_text(start, end, False), -1)
-        self.buffer.select_range(start, end)
+        cb = self.get_clipboard()
+        if cb is not None:
+            cb.set(self.buffer.get_text(start, end, False))
+
+
+# --------------------------------------------------------------------------
+# model list items
+# --------------------------------------------------------------------------
+
+class ModelItem(GObject.Object):
+    __gtype_name__ = "LMModelItem"
+
+    name = GObject.Property(type=str, default="")
+    quant = GObject.Property(type=str, default="")
+    size_text = GObject.Property(type=str, default="")
+    ctx_text = GObject.Property(type=str, default="")
+    vram_text = GObject.Property(type=str, default="")
+    size_value = GObject.Property(type=float, default=0.0)
+    ctx_value = GObject.Property(type=float, default=0.0)
+    vram_value = GObject.Property(type=float, default=0.0)
+
+    def __init__(self, model: core.ModelRef, last_path: str = "") -> None:
+        super().__init__()
+        self.model = model
+        self.path = str(model.path)
+        self.name = model.name + ("  (last)" if self.path == last_path else "")
 
 
 # --------------------------------------------------------------------------
 # applications
 # --------------------------------------------------------------------------
 
-class LocalManagerApp(Gtk.Application):
+class LocalManagerApp(Adw.Application):
     def __init__(self, config_path: Path | None = None) -> None:
         super().__init__(application_id=APP_ID)
         self.cfg, self.cfg_path = core.load_config(config_path)
@@ -171,95 +237,173 @@ class LocalManagerApp(Gtk.Application):
             self.win.start_build()
 
 
-class MainWindow(Gtk.ApplicationWindow):
+class MainWindow(Adw.ApplicationWindow):
+    PAGE_TITLES = {
+        "models": "Models",
+        "server": "Server",
+        "build": "Build",
+        "settings": "Settings",
+    }
+
     def __init__(self, app: LocalManagerApp) -> None:
         super().__init__(application=app, title="llama.cpp local manager")
         self.app = app
         self.cfg = app.cfg
         self.set_default_size(1180, 760)
-        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_size_request(420, 300)
 
         self._load_css()
         self.ai = 0  # idle-load cursor for model metadata
         self._models: list[core.ModelRef] = []
         self._last_log_had_oom = False
 
-        header = Gtk.HeaderBar()
-        header.set_show_close_button(True)
-        header.set_title("llama.cpp local manager")
-        header.set_subtitle(f"{core.REPO_ROOT}")
-        self.set_titlebar(header)
-        self.status_label = Gtk.Label(label="idle")
-        self.status_label.get_style_context().add_class("lm-status")
-        header.pack_end(self.status_label)
-        self.stop_btn = Gtk.Button.new_with_label("Stop")
-        self.stop_btn.get_style_context().add_class("destructive-action")
-        self.stop_btn.set_sensitive(False)
-        self.stop_btn.set_no_show_all(True)
-        self.stop_btn.connect("clicked", self._on_stop)
-        header.pack_end(self.stop_btn)
-        dark_btn = Gtk.ToggleButton()
-        dark_btn.set_image(Gtk.Image.new_from_icon_name("weather-clear-night-symbolic", Gtk.IconSize.BUTTON))
-        dark_btn.set_tooltip_text("Toggle dark theme")
-        dark_btn.connect("toggled", self._on_dark_toggled)
-        header.pack_start(dark_btn)
-
-        self.stack_notebook = Gtk.Notebook()
-        self.stack_notebook.connect("switch-page", self._on_tab_switch)
-        self.nb = self.stack_notebook
+        self.stack = Adw.ViewStack()
+        self.stack.set_vexpand(True)
+        self.stack.set_hexpand(True)
 
         self.models_view = ModelsView(self)
         self.server_view = ServerView(self)
         self.build_view = BuildView(self)
         self.settings_view = SettingsView(self)
 
-        self.nb.append_page(self.models_view, Gtk.Label(label="Models"))
-        self.nb.append_page(self.server_view, Gtk.Label(label="Server"))
-        self.nb.append_page(self.build_view, Gtk.Label(label="Build"))
-        self.nb.append_page(self.settings_view, Gtk.Label(label="Settings"))
-        self.add(self.nb)
+        self.stack.add_titled_with_icon(self.models_view, "models", "Models", "view-grid-symbolic")
+        self.stack.add_titled_with_icon(self.server_view, "server", "Server", "network-server-symbolic")
+        self.stack.add_titled_with_icon(self.build_view, "build", "Build", "applications-engineering-symbolic")
+        self.stack.add_titled_with_icon(self.settings_view, "settings", "Settings", "preferences-system-symbolic")
+
+        self.view_switcher = Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE)
+
+        self.nav_popover = Gtk.Popover()
+        nav_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        nav_box.set_margin_top(6)
+        nav_box.set_margin_bottom(6)
+        for name, title in self.PAGE_TITLES.items():
+            btn = Gtk.Button(label=title)
+            btn.add_css_class("flat")
+            btn.set_halign(Gtk.Align.START)
+            btn.connect(
+                "clicked",
+                lambda _b, n=name: (self.stack.set_visible_child_name(n), self.nav_popover.popdown()),
+            )
+            nav_box.append(btn)
+        self.nav_popover.set_child(nav_box)
+        self.nav_button = Gtk.MenuButton(label="Models")
+        self.nav_button.add_css_class("flat")
+        self.nav_button.set_popover(self.nav_popover)
+        self.nav_button.set_tooltip_text("Switch page")
+        self.nav_button.set_visible(False)
+
+        nav_area = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        nav_area.append(self.view_switcher)
+        nav_area.append(self.nav_button)
+        self.stack.connect("notify::visible-child-name", self._on_page_changed)
+
+        header = Adw.HeaderBar()
+        header.set_title_widget(nav_area)
+
+        self.dark_btn = Gtk.ToggleButton(icon_name="weather-clear-night-symbolic")
+        self.dark_btn.add_css_class("flat")
+        self.dark_btn.set_tooltip_text("Toggle dark theme")
+        self.dark_btn.connect("toggled", self._on_dark_toggled)
+        header.pack_start(self.dark_btn)
+
+        self.status_label = Gtk.Label(label="idle")
+        self.status_label.add_css_class("lm-status")
+        self.status_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.status_label.set_max_width_chars(40)
+        header.pack_end(self.status_label)
+
+        self.stop_btn = Gtk.Button(label="Stop")
+        self.stop_btn.add_css_class("destructive-action")
+        self.stop_btn.set_visible(False)
+        self.stop_btn.set_sensitive(False)
+        self.stop_btn.connect("clicked", self._on_stop)
+        header.pack_end(self.stop_btn)
+
+        self.toast_overlay = Adw.ToastOverlay()
+        self.toast_overlay.set_child(self.stack)
+
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(header)
+        toolbar.set_content(self.toast_overlay)
+        self.set_content(toolbar)
+
+        self._install_breakpoints()
 
         self.refresh_models()
         self.refresh_git()
-        self.show_all()
-        self.nb.set_current_page(0)
+        self.stack.set_visible_child_name("models")
 
     # -- styling ---------------------------------------------------------
 
     def _load_css(self) -> None:
-        css = b"""
+        css = """
         .lm-status {
             background: alpha(currentColor, 0.08);
-            border-radius: 6px;
+            border-radius: 999px;
             padding: 2px 10px;
             font-weight: bold;
         }
-        .lm-card {
-            background: alpha(currentColor, 0.04);
-            border-radius: 8px;
-            padding: 10px;
-        }
-        .lm-title { font-weight: bold; font-size: 1.05em; }
-        .lm-mono { font-family: monospace; }
-        .lm-warn { color: #e5a50a; }
-        .lm-bad { color: #e01b24; }
         .lm-ok { color: #2ec27e; }
+        .lm-bad { color: #e01b24; }
+        .lm-warn { color: #e5a50a; }
+        .lm-mono { font-family: monospace; }
         """
         try:
             provider = Gtk.CssProvider()
-            provider.load_from_data(css)
-            Gtk.StyleContext.add_provider_for_screen(
-                self.get_screen(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-            )
+            provider.load_from_data(css.encode("utf-8"))
+            display = Gdk.Display.get_default()
+            if display is not None:
+                Gtk.StyleContext.add_provider_for_display(
+                    display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                )
         except Exception:  # noqa: BLE001 - CSS is cosmetic
             pass
 
+    def _install_breakpoints(self) -> None:
+        # libadwaita applies one breakpoint per window, so group all setters
+        # under a single narrow/wide pair at the same width.
+        splits = (
+            (self.models_view.split, self.models_view.sidebar_toggle),
+            (self.server_view.split, self.server_view.sidebar_toggle),
+            (self.build_view.split, self.build_view.sidebar_toggle),
+        )
+
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 760px"))
+        for split, toggle in splits:
+            narrow.add_setter(split, "collapsed", True)
+            narrow.add_setter(split, "show-sidebar", False)
+            narrow.add_setter(toggle, "visible", True)
+        narrow.add_setter(self.status_label, "visible", False)
+        narrow.add_setter(self.view_switcher, "visible", False)
+        narrow.add_setter(self.nav_button, "visible", True)
+        self.add_breakpoint(narrow)
+
+        wide = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("min-width: 761px"))
+        for split, toggle in splits:
+            wide.add_setter(split, "collapsed", False)
+            wide.add_setter(split, "show-sidebar", True)
+            wide.add_setter(toggle, "visible", False)
+        wide.add_setter(self.status_label, "visible", True)
+        wide.add_setter(self.view_switcher, "visible", True)
+        wide.add_setter(self.nav_button, "visible", False)
+        self.add_breakpoint(wide)
+
     def _on_dark_toggled(self, btn: Gtk.ToggleButton) -> None:
-        settings = Gtk.Settings.get_default()
-        if settings is not None:
-            settings.set_property("gtk-application-prefer-dark-theme", btn.get_active())
+        active = btn.get_active()
+        manager = Adw.StyleManager.get_default()
+        if manager is not None:
+            manager.set_color_scheme(
+                Adw.ColorScheme.FORCE_DARK if active else Adw.ColorScheme.DEFAULT
+            )
+        btn.set_icon_name(
+            "weather-clear-symbolic" if active else "weather-clear-night-symbolic"
+        )
 
     # -- status ----------------------------------------------------------
+
+    def show_page(self, name: str) -> None:
+        self.stack.set_visible_child_name(name)
 
     def set_status(self, text: str, kind: str = "") -> None:
         self.status_label.set_text(text)
@@ -268,6 +412,9 @@ class MainWindow(Gtk.ApplicationWindow):
             ctx.remove_class(cls)
         if kind:
             ctx.add_class(kind)
+
+    def toast(self, text: str) -> None:
+        self.toast_overlay.add_toast(Adw.Toast.new(text))
 
     def _refresh_stop_visibility(self) -> None:
         busy = self.app.is_busy()
@@ -283,12 +430,11 @@ class MainWindow(Gtk.ApplicationWindow):
         return True
 
     def _warn(self, msg: str) -> None:
-        dialog = Gtk.MessageDialog(
-            transient_for=self, flags=0, message_type=Gtk.MessageType.WARNING,
-            buttons=Gtk.ButtonsType.OK, text=msg,
-        )
-        dialog.run()
-        dialog.destroy()
+        dialog = Adw.AlertDialog(heading="Warning", body=msg)
+        dialog.add_response("ok", "OK")
+        dialog.set_default_response("ok")
+        dialog.set_close_response("ok")
+        dialog.present(self)
 
     def _on_stop(self, *_: Any) -> None:
         if self.app.job and self.app.job.running:
@@ -325,7 +471,7 @@ class MainWindow(Gtk.ApplicationWindow):
         head = info.get("head", "?")
         dirty = " *" if info.get("dirty") else ""
         self.build_view.set_git_info(f"{branch} @{head}{dirty}")
-        if self.server_view and self.app.job is None:
+        if self.app.job is None:
             self.set_status(f"{branch}{dirty}", "")
 
     # -- launch ----------------------------------------------------------
@@ -374,7 +520,7 @@ class MainWindow(Gtk.ApplicationWindow):
         low = text.lower()
         if "out of memory" in low or "unable to allocate" in low:
             self._last_log_had_oom = True
-        self.server_view.log.append(text)
+        self.server_view.log.append_line(text)
 
     def _on_server_done(self, code: int) -> None:
         self.app.job = None
@@ -422,7 +568,7 @@ class MainWindow(Gtk.ApplicationWindow):
         log.line(f"$ {core.command_to_shell(cmd)}", "sys")
         log.line(f"launching in {name}...", "sys")
         core.spawn_job(base + cmd, mode="cli", label=opts.model.name, cwd=core.REPO_ROOT,
-                       on_line=lambda line: log.append(core.strip_ansi(line)),
+                       on_line=lambda line: log.append_line(core.strip_ansi(line)),
                        idle_scheduler=idle)
 
     # -- build -----------------------------------------------------------
@@ -451,7 +597,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 tag = "err"
             elif clean.startswith("==>") or clean.startswith("-->"):
                 tag = "sys"
-            log.append(clean, tag)
+            log.append_line(clean, tag)
 
         self.app.job = core.spawn_job(
             cmd, mode="build", label="pull-merge-build.sh", cwd=core.REPO_ROOT, env=env,
@@ -473,8 +619,10 @@ class MainWindow(Gtk.ApplicationWindow):
 
     # -- misc ------------------------------------------------------------
 
-    def _on_tab_switch(self, _nb: Gtk.Notebook, page: Gtk.Widget, _idx: int) -> None:
-        if page is self.build_view:
+    def _on_page_changed(self, _stack: Adw.ViewStack, _pspec: Any) -> None:
+        name = self.stack.get_visible_child_name() or ""
+        self.nav_button.set_label(self.PAGE_TITLES.get(name, name))
+        if name == "build":
             self.refresh_git()
 
     def open_url(self, url: str) -> None:
@@ -487,165 +635,272 @@ class MainWindow(Gtk.ApplicationWindow):
 # --------------------------------------------------------------------------
 
 class ModelsView(Gtk.Box):
-    COLS = ("Name", "Quant", "Size", "Ctx", "Est. VRAM")
+    COLUMNS = (
+        ("Name", "name", "name", False, True),
+        ("Quant", "quant", "quant", False, False),
+        ("Size", "size_text", "size_value", True, False),
+        ("Ctx", "ctx_text", "ctx_value", True, False),
+        ("Est. VRAM", "vram_text", "vram_value", True, False),
+    )
 
     def __init__(self, win: MainWindow) -> None:
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.win = win
-        self.set_border_width(8)
-        self.set_margin_top(4)
         self._models: list[core.ModelRef] = []
         self._last_model = ""
         self._selected_model: core.ModelRef | None = None
 
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tools = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tools.set_margin_start(12)
+        tools.set_margin_end(12)
+        tools.set_margin_top(8)
+        tools.set_margin_bottom(6)
         self.filter = Gtk.SearchEntry()
         self.filter.set_placeholder_text("Filter models (name, quant, arch)")
+        self.filter.set_hexpand(True)
         self.filter.connect("search-changed", self._on_filter)
-        top.pack_start(self.filter, True, True, 0)
-        refresh = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
+        tools.append(self.filter)
+
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic")
+        refresh.add_css_class("flat")
         refresh.set_tooltip_text("Rescan models_dir")
         refresh.connect("clicked", lambda *_: self.win.refresh_models())
-        top.pack_start(refresh, False, False, 0)
-        self.pack_start(top, False, False, 0)
+        tools.append(refresh)
 
-        self.store = Gtk.ListStore(str, str, str, str, str, object)
-        self.filtered = self.store.filter_new()
-        self.filtered.set_visible_func(self._visible_func)
-        self.tree = Gtk.TreeView(model=self.filtered)
-        self.tree.set_tooltip_column(0)
-        for i, title in enumerate(self.COLS):
-            col = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=i)
-            if title in ("Size", "Ctx", "Est. VRAM"):
-                col.set_alignment(1.0)
-                for rend in col.get_cells():
-                    rend.set_property("xalign", 1.0)
-            col.set_resizable(True)
-            col.set_sort_column_id(i)
-            self.tree.append_column(col)
-        self.tree.set_search_column(0)
-        sel = self.tree.get_selection()
-        sel.connect("changed", self._on_select)
+        self.sidebar_toggle = Gtk.ToggleButton(label="Details")
+        self.sidebar_toggle.add_css_class("flat")
+        self.sidebar_toggle.set_tooltip_text("Show model details")
+        self.sidebar_toggle.set_visible(False)
+        tools.append(self.sidebar_toggle)
+        self.append(tools)
 
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        scroll.set_vexpand(True)
-        scroll.add(self.tree)
+        self.items = Gio.ListStore.new(ModelItem)
+        self.custom_filter = Gtk.CustomFilter.new(self._match_item)
+        self.filter_model = Gtk.FilterListModel(model=self.items, filter=self.custom_filter)
+        self.column_view = Gtk.ColumnView()
+        self.sort_model = Gtk.SortListModel(
+            model=self.filter_model, sorter=self.column_view.get_sorter()
+        )
+        self.selection = Gtk.SingleSelection(model=self.sort_model, autoselect=False)
+        self.selection.connect("notify::selected-item", self._on_select)
+        self.column_view.set_model(self.selection)
+        self.column_view.set_show_column_separators(True)
+        self.column_view.set_show_row_separators(True)
 
-        details_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        details_head = Gtk.Label(label="Model details", xalign=0.0)
-        details_head.get_style_context().add_class("dim-label")
-        details_box.pack_start(details_head, False, False, 0)
+        for title, text_prop, sort_prop, numeric, expand in self.COLUMNS:
+            factory = Gtk.SignalListItemFactory()
+            factory.connect("setup", lambda _f, li, n=numeric: self._setup_cell(li, n))
+            factory.connect("bind", lambda _f, li, p=text_prop: self._bind_cell(li, p))
+            factory.connect("unbind", self._unbind_cell)
+            column = Gtk.ColumnViewColumn(title=title, factory=factory)
+            column.set_resizable(True)
+            column.set_expand(expand)
+            column.set_sorter(Gtk.CustomSorter.new(self._sort_items, sort_prop))
+            self.column_view.append_column(column)
+
+        list_scroll = Gtk.ScrolledWindow()
+        list_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        list_scroll.set_child(self.column_view)
+        list_scroll.set_vexpand(True)
+
+        self.empty_page = Adw.StatusPage()
+        self.empty_page.set_icon_name("folder-open-symbolic")
+        self.empty_page.set_title("No models found")
+        empty_btn = Gtk.Button(label="Open Settings")
+        empty_btn.add_css_class("suggested-action")
+        empty_btn.set_halign(Gtk.Align.CENTER)
+        empty_btn.connect("clicked", lambda *_: self.win.show_page("settings"))
+        self.empty_page.set_child(empty_btn)
+
+        self.list_stack = Gtk.Stack()
+        self.list_stack.set_vexpand(True)
+        self.list_stack.add_named(list_scroll, "list")
+        self.list_stack.add_named(self.empty_page, "empty")
+
+        details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        details_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        details_head.set_margin_start(12)
+        details_head.set_margin_end(12)
+        details_head.set_margin_top(10)
+        details_head.set_margin_bottom(4)
+        details_title = Gtk.Label(label="Model details", xalign=0.0)
+        details_title.add_css_class("heading")
+        details_head.append(details_title)
+        details.append(details_head)
+
         self.detail_buf = Gtk.TextBuffer()
         self.detail = Gtk.TextView(buffer=self.detail_buf)
         self.detail.set_editable(False)
         self.detail.set_cursor_visible(False)
         self.detail.set_monospace(True)
-        self.detail.override_font(_mono())
-        self.detail.set_wrap_mode(Gtk.WrapMode.NONE)
-        dscroll = Gtk.ScrolledWindow()
-        dscroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        dscroll.add(self.detail)
-        self._detail_scroll = dscroll
-        details_box.pack_start(dscroll, True, True, 0)
+        self.detail.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.detail.set_top_margin(6)
+        self.detail.set_bottom_margin(6)
+        self.detail.set_left_margin(8)
+        self.detail.set_right_margin(8)
+        detail_scroll = Gtk.ScrolledWindow()
+        detail_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        detail_scroll.set_child(self.detail)
+        detail_scroll.set_vexpand(True)
+        details.append(detail_scroll)
 
-        list_pane = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
-        list_pane.pack1(scroll, resize=True, shrink=False)
-        list_pane.pack2(details_box, resize=False, shrink=False)
-        self._list_pane = list_pane
-        self.pack_start(list_pane, True, True, 0)
+        self.split = Adw.OverlaySplitView(sidebar=details, content=self.list_stack)
+        self.split.set_sidebar_position(Gtk.PackType.END)
+        self.split.set_show_sidebar(True)
+        self.split.set_min_sidebar_width(280)
+        self.split.set_max_sidebar_width(420)
+        self.split.set_vexpand(True)
+        self.sidebar_toggle.bind_property(
+            "active", self.split, "show-sidebar",
+            GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE,
+        )
+        self.append(self.split)
 
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        load_btn = Gtk.Button(label="Load into Server tab")
-        load_btn.connect("clicked", self._on_load_into_server)
-        actions.pack_start(load_btn, False, False, 0)
-        web_btn = Gtk.Button(label="Launch web")
-        web_btn.get_style_context().add_class("suggested-action")
-        web_btn.connect("clicked", self._on_launch_web)
-        actions.pack_start(web_btn, False, False, 0)
-        cli_btn = Gtk.Button(label="Launch CLI")
-        cli_btn.connect("clicked", self._on_launch_cli)
-        actions.pack_start(cli_btn, False, False, 0)
-        copy_btn = Gtk.Button(label="Copy path")
-        copy_btn.connect("clicked", self._on_copy_path)
-        actions.pack_end(copy_btn, False, False, 0)
-        self.pack_start(actions, False, False, 0)
+        actions.set_margin_start(12)
+        actions.set_margin_end(12)
+        actions.set_margin_top(6)
+        actions.set_margin_bottom(10)
+        self.load_btn = Gtk.Button(label="Load")
+        self.load_btn.set_tooltip_text("Load into the Server tab")
+        self.load_btn.connect("clicked", self._on_load_into_server)
+        actions.append(self.load_btn)
 
-    # -- model list wiring ----------------------------------------------
+        self.web_btn = Gtk.Button(label="Launch web")
+        self.web_btn.set_tooltip_text("Start llama-server and open the web UI")
+        self.web_btn.add_css_class("suggested-action")
+        self.web_btn.connect("clicked", self._on_launch_web)
+        actions.append(self.web_btn)
+
+        self.cli_btn = Gtk.Button(label="Launch CLI")
+        self.cli_btn.set_tooltip_text("Start llama-completion in a terminal")
+        self.cli_btn.connect("clicked", self._on_launch_cli)
+        actions.append(self.cli_btn)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        actions.append(spacer)
+
+        self.copy_btn = Gtk.Button(label="Copy")
+        self.copy_btn.set_tooltip_text("Copy the model path")
+        self.copy_btn.connect("clicked", self._on_copy_path)
+        actions.append(self.copy_btn)
+        self.append(actions)
+
+        self._set_actions_sensitive(False)
+        self.empty_page.set_description("Set models_dir in the Settings tab.")
+
+    # -- list wiring -----------------------------------------------------
+
+    def _setup_cell(self, list_item: Gtk.ListItem, numeric: bool) -> None:
+        label = Gtk.Label(xalign=1.0 if numeric else 0.0)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        label.set_width_chars(1)
+        list_item.set_child(label)
+
+    def _bind_cell(self, list_item: Gtk.ListItem, prop: str) -> None:
+        item = list_item.get_item()
+        label = list_item.get_child()
+        old = getattr(list_item, "_binding", None)
+        if old is not None:
+            old.unbind()
+        list_item._binding = item.bind_property(
+            prop, label, "label", GObject.BindingFlags.SYNC_CREATE
+        )
+        label.set_tooltip_text(getattr(item, "path", ""))
+
+    def _unbind_cell(self, _factory: Gtk.SignalListItemFactory,
+                     list_item: Gtk.ListItem) -> None:
+        binding = getattr(list_item, "_binding", None)
+        if binding is not None:
+            binding.unbind()
+            list_item._binding = None
+
+    def _sort_items(self, a: ModelItem, b: ModelItem, prop: str = "name") -> int:
+        va = a.get_property(prop)
+        vb = b.get_property(prop)
+        if isinstance(va, str):
+            va = va.casefold()
+            vb = vb.casefold()
+        return (va > vb) - (va < vb)
+
+    def _match_item(self, item: ModelItem, _data: Any = None) -> bool:
+        text = self.filter.get_text().strip().casefold()
+        if not text:
+            return True
+        hay = " ".join((
+            item.name, item.quant, item.size_text, item.ctx_text, item.vram_text,
+        )).casefold()
+        return text in hay
+
+    def _on_filter(self, *_: Any) -> None:
+        self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
 
     def set_models(self, models: list[core.ModelRef], last_model: str = "") -> None:
         self._models = models
         self._last_model = last_model
-        self.store.clear()
-        for m in models:
-            marker = "  (last)" if str(m.path) == last_model else ""
-            self.store.append([m.name + marker, "", "", "", "", m])
+        self.items.remove_all()
+        for model in models:
+            self.items.append(ModelItem(model, last_model))
+        self.list_stack.set_visible_child_name("list" if models else "empty")
         if models:
-            self.tree.get_selection().select_iter(self.filtered.get_iter_first())
+            self.selection.set_selected(0)
 
     def load_row_metadata(self, index: int) -> None:
-        if index >= len(self.store):
+        item = self.items.get_item(index)
+        if item is None or item.quant:
             return
-        it = self.store.get_iter(Gtk.TreePath.new_from_indices([index]))
-        model: core.ModelRef = self.store.get_value(it, 5)
-        if model is None or self.store.get_value(it, 1):
-            return
+        model = item.model
         info = core.read_gguf_info(model.path)
-        model._info = info  # type: ignore[attr-defined]
-        ctx = str(info.context_length) if info.context_length else "-"
-        size = model.total_size_human if model.is_split else info.size_human
-        est = core.estimate_vram_mib(
-            model.total_size_bytes or info.size_bytes,
-            info.context_length,
-            info.block_count,
-        )
-        self.store.set(it, 1, info.quant, 2, size, 3, ctx, 4, f"{est / 1024.0:.1f} GiB")
+        model._info = info
+        ctx = info.context_length or 0
+        size_bytes = model.total_size_bytes or info.size_bytes
+        est = core.estimate_vram_mib(size_bytes, info.context_length, info.block_count)
+        item.quant = info.quant
+        item.size_text = model.total_size_human if model.is_split else info.size_human
+        item.ctx_text = str(ctx) if ctx else "-"
+        item.vram_text = f"{est / 1024.0:.1f} GiB"
+        item.size_value = float(size_bytes)
+        item.ctx_value = float(ctx)
+        item.vram_value = float(est)
         if self._selected_model is model:
             self._show_details(model)
 
-    def _fit_details_height(self) -> None:
-        """Size the details view to its text so nothing is ever clipped."""
-        layout = self.detail.create_pango_layout("Xg")
-        _, lh = layout.get_pixel_size()
-        lines = max(1, self.detail_buf.get_line_count())
-        self._detail_scroll.set_min_content_height(lh * lines + 12)
-
     def show_empty(self, models_dir: str) -> None:
-        self.detail_buf.set_text(f"No .gguf files found under:\n  {models_dir}\n\nSet models_dir in the Settings tab.")
-        self._fit_details_height()
+        self.empty_page.set_description(
+            f"No .gguf files found under:\n{models_dir}\n\nSet models_dir in the Settings tab."
+        )
+        self.list_stack.set_visible_child_name("empty")
+        self.detail_buf.set_text("")
+        self._selected_model = None
+        self._set_actions_sensitive(False)
 
     def _selected_model_by_path(self, path: str) -> core.ModelRef | None:
-        for m in self._models:
-            if str(m.path) == path:
-                return m
+        for model in self._models:
+            if str(model.path) == path:
+                return model
         return None
 
-    # -- helpers ---------------------------------------------------------
+    # -- selection -------------------------------------------------------
 
-    def _visible_func(self, model: Gtk.TreeModel, it: Gtk.TreeIter, _data: Any) -> bool:
-        text = self.filter.get_text().strip().lower()
-        if not text:
-            return True
-        hay = " ".join(str(model.get_value(it, i)) for i in range(5)).lower()
-        return text in hay
-
-    def _on_filter(self, *_: Any) -> None:
-        self.filtered.refilter()
-
-    def _on_select(self, sel: Gtk.TreeSelection) -> None:
-        model, it = sel.get_selected()
-        if model is None or it is None:
+    def _on_select(self, selection: Gtk.SingleSelection, _pspec: Any) -> None:
+        item = selection.get_selected_item()
+        if item is None:
+            self._selected_model = None
+            self._set_actions_sensitive(False)
             return
-        child = self.filtered.convert_iter_to_child_iter(it)
-        self._selected_model = self.store.get_value(child, 5)
-        if self._selected_model is not None:
-            self._show_details(self._selected_model)
+        self._selected_model = item.model
+        self._set_actions_sensitive(True)
+        self._show_details(item.model)
+
+    def _set_actions_sensitive(self, sensitive: bool) -> None:
+        for btn in (self.load_btn, self.web_btn, self.cli_btn, self.copy_btn):
+            btn.set_sensitive(sensitive)
 
     def _show_details(self, model: core.ModelRef) -> None:
         info = getattr(model, "_info", None)
         if info is None:
             self.detail_buf.set_text("Reading GGUF metadata...")
-            self._fit_details_height()
             return
         lines = [
             f"name        : {info.display_name}",
@@ -671,7 +926,6 @@ class ModelsView(Gtk.Box):
         if info.error:
             lines.append(f"error       : {info.error}")
         self.detail_buf.set_text("\n".join(lines))
-        self._fit_details_height()
 
     # -- actions ---------------------------------------------------------
 
@@ -728,7 +982,7 @@ class ModelsView(Gtk.Box):
             self.win._warn("Select a model first.")
             return
         self.win.server_view.apply_options(opts)
-        self.win.nb.set_current_page(1)
+        self.win.show_page("server")
         self.win.start_server(opts)
 
     def _on_launch_cli(self, *_: Any) -> None:
@@ -738,7 +992,7 @@ class ModelsView(Gtk.Box):
             self.win._warn("Select a model first.")
             return
         opts.extra_args = [str(x) for x in (self.win.cfg.get("extra_cli_args") or [])]
-        self.win.nb.set_current_page(1)
+        self.win.show_page("server")
         self.win.run_cli(opts)
 
     def _on_load_into_server(self, *_: Any) -> None:
@@ -747,14 +1001,16 @@ class ModelsView(Gtk.Box):
             self.win._warn("Select a model first.")
             return
         self.win.server_view.select_model_path(str(model.path))
-        self.win.nb.set_current_page(1)
+        self.win.show_page("server")
 
     def _on_copy_path(self, *_: Any) -> None:
         model = self._selected_model
         if model is None:
             return
-        cb = Gtk.Clipboard.get_default(self.get_display())
-        cb.set_text(str(model.path), -1)
+        cb = self.get_clipboard()
+        if cb is not None:
+            cb.set(str(model.path))
+        self.win.toast("Model path copied")
 
 
 # --------------------------------------------------------------------------
@@ -767,181 +1023,206 @@ class ServerView(Gtk.Box):
         self.win = win
         self._probe_source: int | None = None
         self._preset_keys: set[str] = set()
+        self._paths: list[str] = []
+        self._url = ""
+        self._loading_models = False
 
-        pane = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-        pane.set_position(380)
+        prefs = Adw.PreferencesPage()
+        prefs.set_vexpand(True)
 
-        # left: controls
-        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        left.set_border_width(10)
-        title = Gtk.Label(label="Launch options", xalign=0.0)
-        title.get_style_context().add_class("lm-title")
-        left.pack_start(title, False, False, 0)
+        model_group = Adw.PreferencesGroup(title="Model")
+        self.model_row = Adw.ComboRow(title="Model")
+        self.model_row.connect("notify::selected", self._on_model_changed)
+        model_group.add(self.model_row)
 
-        self.model_combo = Gtk.ComboBoxText()
-        self.model_combo.connect("changed", self._on_model_changed)
-        left.pack_start(_field_row("Model", self.model_combo), False, False, 0)
+        self.mode_row = Adw.ComboRow(title="Mode")
+        _set_combo_values(self.mode_row, ["server", "cli"], "server")
+        self.mode_row.connect("notify::selected", lambda *_: self._update_preview())
+        model_group.add(self.mode_row)
+        prefs.add(model_group)
 
-        self.mode_combo = Gtk.ComboBoxText()
-        self.mode_combo.append_text("server")
-        self.mode_combo.append_text("cli")
-        self.mode_combo.set_active(0)
-        self.mode_combo.connect("changed", lambda *_: self._update_preview())
-        left.pack_start(_field_row("Mode", self.mode_combo), False, False, 0)
+        memory_group = Adw.PreferencesGroup(title="Memory")
+        self.ngl = _spin_row("GPU layers (-ngl)", 0, 999, 1, "0 = CPU only")
+        self.ncmoe = _spin_row("MoE layers on CPU (-ncmoe)", 0, 999, 1, "0 = experts on GPU")
+        self.cpu_moe = _switch_row("All MoE experts on CPU (--cpu-moe)")
+        self.ctx = _spin_row("Context (-c)", 0, 10_000_000, 512, "0 = model default")
+        for row in (self.ngl, self.ncmoe, self.cpu_moe, self.ctx):
+            memory_group.add(row)
+        prefs.add(memory_group)
 
-        self.ngl = Gtk.SpinButton.new_with_range(0, 999, 1)
-        left.pack_start(_field_row("GPU layers -ngl", self.ngl, "0 = CPU only"), False, False, 0)
+        attn_group = Adw.PreferencesGroup(title="Attention and KV cache")
+        self.flash_attn = Adw.ComboRow(title="Flash attention (-fa)")
+        _set_combo_values(self.flash_attn, ["auto", "on", "off"], "auto")
+        attn_group.add(self.flash_attn)
 
-        self.ncmoe = Gtk.SpinButton.new_with_range(0, 999, 1)
-        left.pack_start(
-            _field_row("MoE layers on CPU -ncmoe", self.ncmoe, "0 = experts on GPU"),
-            False, False, 0,
+        self.ctk = _entry_row("KV cache type K (-ctk)", "empty = default")
+        _add_suggestion_menu(self.ctk, ["", "f16", "bf16", "q8_0", "q4_0"])
+        attn_group.add(self.ctk)
+
+        self.ctv = _entry_row("KV cache type V (-ctv)", "empty = default")
+        _add_suggestion_menu(self.ctv, ["", "f16", "bf16", "q8_0", "q4_0"])
+        attn_group.add(self.ctv)
+        prefs.add(attn_group)
+
+        network_group = Adw.PreferencesGroup(title="Network")
+        self.host = _entry_row("Host")
+        network_group.add(self.host)
+        self.port = _spin_row("Port", 1, 65535, 1)
+        network_group.add(self.port)
+        self.alias = _entry_row("API alias (-a)")
+        network_group.add(self.alias)
+
+        key_row = Adw.ActionRow(title="API key")
+        self.api_key = Gtk.PasswordEntry()
+        self.api_key.set_show_peek_icon(True)
+        self.api_key.set_property("placeholder-text", "optional")
+        self.api_key.set_width_chars(18)
+        key_row.add_suffix(self.api_key)
+        network_group.add(key_row)
+        prefs.add(network_group)
+
+        advanced_group = Adw.PreferencesGroup(title="Advanced")
+        self.mmproj = _switch_row("Attach sibling mmproj")
+        advanced_group.add(self.mmproj)
+
+        self.mtp = _switch_row(
+            "MTP draft (--spec-type draft-mtp)",
+            "Use the model's built-in MTP head as draft model (faster, same output)",
         )
+        advanced_group.add(self.mtp)
 
-        self.cpu_moe = Gtk.CheckButton(label="All MoE experts on CPU --cpu-moe")
-        left.pack_start(self.cpu_moe, False, False, 0)
+        self.mtp_n_max = _spin_row("MTP draft tokens (-spec-draft-n-max)", 1, 8, 1, "2 works well")
+        advanced_group.add(self.mtp_n_max)
 
-        self.ctx = Gtk.SpinButton.new_with_range(0, 10_000_000, 512)
-        left.pack_start(_field_row("Context -c", self.ctx, "0 = model default"), False, False, 0)
-
-        self.flash_attn = Gtk.ComboBoxText()
-        for item in ("auto", "on", "off"):
-            self.flash_attn.append_text(item)
-        self.flash_attn.set_active(0)
-        left.pack_start(_field_row("Flash attention -fa", self.flash_attn), False, False, 0)
-
-        self.ctk = Gtk.ComboBoxText.new_with_entry()
-        self.ctv = Gtk.ComboBoxText.new_with_entry()
-        for combo in (self.ctk, self.ctv):
-            for item in ("", "f16", "bf16", "q8_0", "q4_0"):
-                combo.append_text(item)
-        self.ctk.set_active(0)
-        self.ctv.set_active(0)
-        left.pack_start(_field_row("KV cache type K -ctk", self.ctk, "empty = default"), False, False, 0)
-        left.pack_start(_field_row("KV cache type V -ctv", self.ctv, "empty = default"), False, False, 0)
-
-        self.host = Gtk.Entry()
-        left.pack_start(_field_row("Host", self.host), False, False, 0)
-
-        self.port = Gtk.SpinButton.new_with_range(1, 65535, 1)
-        left.pack_start(_field_row("Port", self.port), False, False, 0)
-
-        self.alias = Gtk.Entry()
-        left.pack_start(_field_row("API alias -a", self.alias), False, False, 0)
-
-        self.api_key = Gtk.Entry()
-        self.api_key.set_visibility(False)
-        self.api_key.set_placeholder_text("optional")
-        left.pack_start(_field_row("API key", self.api_key), False, False, 0)
-
-        self.mmproj = Gtk.CheckButton(label="Attach sibling mmproj")
-        left.pack_start(self.mmproj, False, False, 0)
-
-        self.mtp = Gtk.CheckButton(label="MTP draft --spec-type draft-mtp")
-        self.mtp.set_tooltip_text(
-            "Use the model's built-in MTP head as draft model (faster, same output)"
+        self.moe_cache_mib = _spin_row(
+            "MoE expert cache (-moe-cache-mib)", 0, 200_000, 256,
+            "VRAM cache for CPU-resident experts; 0 = off. Lower it if the server runs out of VRAM",
         )
-        left.pack_start(self.mtp, False, False, 0)
+        advanced_group.add(self.moe_cache_mib)
 
-        self.mtp_n_max = Gtk.SpinButton.new_with_range(1, 8, 1)
-        left.pack_start(
-            _field_row("MTP draft tokens -spec-draft-n-max", self.mtp_n_max, "2 works well"),
-            False, False, 0,
+        self.moe_cache_cpu_share = _spin_row(
+            "Cache CPU share (-moe-cache-cpu-share)", 0.0, 1.0, 0.05,
+            "share of cache misses computed on the CPU; 0 is usually fastest with pinned experts",
+            digits=2,
         )
+        advanced_group.add(self.moe_cache_cpu_share)
 
-        self.moe_cache_mib = Gtk.SpinButton.new_with_range(0, 200_000, 256)
-        left.pack_start(
-            _field_row(
-                "MoE expert cache -moe-cache-mib",
-                self.moe_cache_mib,
-                "VRAM cache for CPU-resident experts; 0 = off. Lower it if the server runs out of VRAM",
-            ),
-            False, False, 0,
+        self.load_mode = Adw.ComboRow(title="Load mode (--load-mode)")
+        self.load_mode.set_tooltip_text(
+            "none/mlock keep host experts pinned, which the in-graph MoE cache needs"
         )
+        _set_combo_values(self.load_mode, ["default", "none", "mmap", "mlock", "dio"], "default")
+        advanced_group.add(self.load_mode)
 
-        self.moe_cache_cpu_share = Gtk.SpinButton.new_with_range(0.0, 1.0, 0.05)
-        self.moe_cache_cpu_share.set_digits(2)
-        left.pack_start(
-            _field_row(
-                "Cache CPU share -moe-cache-cpu-share",
-                self.moe_cache_cpu_share,
-                "share of cache misses computed on the CPU; 0 is usually fastest with pinned experts",
-            ),
-            False, False, 0,
-        )
+        self.extra = _entry_row("Extra args", "extra args, space separated")
+        advanced_group.add(self.extra)
+        prefs.add(advanced_group)
 
-        self.load_mode = Gtk.ComboBoxText()
-        for item in ("default", "none", "mmap", "mlock", "dio"):
-            self.load_mode.append_text(item)
-        self.load_mode.set_active(0)
-        left.pack_start(
-            _field_row(
-                "Load mode --load-mode",
-                self.load_mode,
-                "none/mlock keep host experts pinned, which the in-graph MoE cache needs",
-            ),
-            False, False, 0,
-        )
-
-        self.extra = Gtk.Entry()
-        self.extra.set_placeholder_text("extra args, space separated")
-        left.pack_start(_field_row("Extra args", self.extra), False, False, 0)
-
+        command_group = Adw.PreferencesGroup(title="Command")
+        command_row = Adw.PreferencesRow()
         self.cmd_preview = Gtk.Label(xalign=0.0)
-        self.cmd_preview.set_line_wrap(True)
+        self.cmd_preview.set_wrap(True)
         self.cmd_preview.set_selectable(True)
-        self.cmd_preview.get_style_context().add_class("dim-label")
-        self.cmd_preview.get_style_context().add_class("lm-mono")
-        for w in (self.ngl, self.ncmoe, self.ctx, self.host, self.port, self.alias, self.extra):
-            w.connect("changed", lambda *_: self._update_preview())
-        for w in (self.cpu_moe, self.mmproj, self.mtp):
-            w.connect("toggled", self._on_moe_toggled)
-        for w in (self.mtp_n_max, self.moe_cache_mib, self.moe_cache_cpu_share):
-            w.connect("changed", lambda *_: self._update_preview())
-        self.load_mode.connect("changed", lambda *_: self._update_preview())
-        for w in (self.flash_attn, self.ctk, self.ctv):
-            w.connect("changed", lambda *_: self._update_preview())
-        left.pack_start(Gtk.Separator(), False, False, 4)
-        left.pack_start(self.cmd_preview, False, False, 0)
+        self.cmd_preview.add_css_class("lm-mono")
+        self.cmd_preview.add_css_class("dim-label")
+        self.cmd_preview.set_margin_start(6)
+        self.cmd_preview.set_margin_end(6)
+        self.cmd_preview.set_margin_top(6)
+        self.cmd_preview.set_margin_bottom(6)
+        command_row.set_child(self.cmd_preview)
+        command_group.add(command_row)
+        prefs.add(command_group)
 
-        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.recent_group = Adw.PreferencesGroup(title="Recent")
+        self.recent_group.set_description("Last launches")
+        prefs.add(self.recent_group)
+
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        sidebar_title = Gtk.Label(label="Launch options", xalign=0.0)
+        sidebar_title.add_css_class("title-4")
+        sidebar_title.set_margin_start(18)
+        sidebar_title.set_margin_end(18)
+        sidebar_title.set_margin_top(12)
+        sidebar_title.set_margin_bottom(2)
+        sidebar.append(sidebar_title)
+        sidebar.append(prefs)
+
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        buttons.set_margin_start(12)
+        buttons.set_margin_end(12)
+        buttons.set_margin_top(6)
+        buttons.set_margin_bottom(10)
         self.start_btn = Gtk.Button(label="Start")
-        self.start_btn.get_style_context().add_class("suggested-action")
+        self.start_btn.add_css_class("suggested-action")
+        self.start_btn.set_hexpand(True)
         self.start_btn.connect("clicked", self._on_start)
-        btns.pack_start(self.start_btn, True, True, 0)
-        cli_btn = Gtk.Button(label="Start CLI")
-        cli_btn.connect("clicked", self._on_start_cli)
-        btns.pack_start(cli_btn, True, True, 0)
-        left.pack_start(btns, False, False, 0)
+        buttons.append(self.start_btn)
+        self.start_cli_btn = Gtk.Button(label="Start CLI")
+        self.start_cli_btn.set_hexpand(True)
+        self.start_cli_btn.connect("clicked", self._on_start_cli)
+        buttons.append(self.start_cli_btn)
+        sidebar.append(buttons)
 
-        self.open_btn = Gtk.LinkButton.new_with_label("#", "Open web UI")
+        strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        strip.set_margin_start(10)
+        strip.set_margin_end(10)
+        strip.set_margin_top(8)
+        strip.set_margin_bottom(2)
+        self.sidebar_toggle = Gtk.ToggleButton(label="Options")
+        self.sidebar_toggle.add_css_class("flat")
+        self.sidebar_toggle.set_tooltip_text("Show launch options")
+        self.sidebar_toggle.set_visible(False)
+        strip.append(self.sidebar_toggle)
+
+        self.status_spinner = Gtk.Spinner()
+        strip.append(self.status_spinner)
+
+        self.status_text = Gtk.Label(label="Idle. Press Start to launch llama-server.", xalign=0.0)
+        self.status_text.set_ellipsize(Pango.EllipsizeMode.END)
+        self.status_text.set_max_width_chars(60)
+        self.status_text.set_hexpand(True)
+        self.status_text.set_tooltip_text("Idle. Press Start to launch llama-server.")
+        strip.append(self.status_text)
+
+        self.open_btn = Gtk.Button(label="Open web UI")
         self.open_btn.set_sensitive(False)
         self.open_btn.connect("clicked", self._on_open_clicked)
-        left.pack_start(self.open_btn, False, False, 0)
+        strip.append(self.open_btn)
 
-        recent_title = Gtk.Label(label="Recent", xalign=0.0)
-        recent_title.get_style_context().add_class("dim-label")
-        left.pack_start(recent_title, False, False, 6)
-        self.recent_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        left.pack_start(self.recent_box, False, False, 0)
-        self.refresh_recent()
+        self.log = LogView("Server log")
+        self.log.set_vexpand(True)
 
-        pane.pack1(left, resize=True, shrink=False)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        content.append(strip)
+        content.append(self.log)
 
-        # right: log
-        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        right.set_border_width(6)
-        self.banner = Gtk.Label(xalign=0.0)
-        self.banner.get_style_context().add_class("lm-card")
-        self.banner.set_line_wrap(True)
-        right.pack_start(self.banner, False, False, 0)
-        self.log = LogView()
-        right.pack_start(self.log, True, True, 0)
-        pane.pack2(right, resize=True, shrink=False)
+        self.split = Adw.OverlaySplitView(sidebar=sidebar, content=content)
+        self.split.set_sidebar_position(Gtk.PackType.START)
+        self.split.set_show_sidebar(True)
+        self.split.set_min_sidebar_width(340)
+        self.split.set_max_sidebar_width(460)
+        self.split.set_vexpand(True)
+        self.sidebar_toggle.bind_property(
+            "active", self.split, "show-sidebar",
+            GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE,
+        )
+        self.append(self.split)
 
-        self.pack_start(pane, True, True, 0)
+        self._connect_preview_signals()
         self.set_running(False, "")
         self.seed_defaults()
+
+    def _connect_preview_signals(self) -> None:
+        for row in (self.ngl, self.ncmoe, self.ctx, self.port, self.mtp_n_max,
+                    self.moe_cache_mib, self.moe_cache_cpu_share):
+            row.connect("notify::value", lambda *_: self._update_preview())
+        for row in (self.host, self.alias, self.ctk, self.ctv, self.extra):
+            row.connect("changed", lambda *_: self._update_preview())
+        for row in (self.cpu_moe, self.mmproj, self.mtp):
+            row.connect("notify::active", self._on_moe_toggled)
+        for row in (self.flash_attn, self.load_mode):
+            row.connect("notify::selected", lambda *_: self._update_preview())
+        self.api_key.connect("changed", lambda *_: self._update_preview())
 
     def seed_defaults(self) -> None:
         cfg = self.win.cfg
@@ -949,14 +1230,16 @@ class ServerView(Gtk.Box):
         self.ncmoe.set_value(int(cfg.get("default_ncmoe", 0) or 0))
         self.cpu_moe.set_active(bool(cfg.get("default_cpu_moe", False)))
         self.ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
-        _set_combo_value(self.flash_attn, str(cfg.get("default_flash_attn") or "auto"))
-        _set_combo_value(self.ctk, str(cfg.get("default_ctk") or ""))
-        _set_combo_value(self.ctv, str(cfg.get("default_ctv") or ""))
+        _set_combo_values(self.flash_attn, ["auto", "on", "off"],
+                          str(cfg.get("default_flash_attn") or "auto"))
+        self.ctk.set_text(str(cfg.get("default_ctk") or ""))
+        self.ctv.set_text(str(cfg.get("default_ctv") or ""))
         self.mtp.set_active(bool(cfg.get("default_mtp", False)))
         self.mtp_n_max.set_value(int(cfg.get("default_mtp_n_max", 2) or 2))
         self.moe_cache_mib.set_value(int(cfg.get("default_moe_cache_mib", 0) or 0))
         self.moe_cache_cpu_share.set_value(float(cfg.get("default_moe_cache_cpu_share", 0.0) or 0.0))
-        _set_combo_value(self.load_mode, str(cfg.get("default_load_mode") or "default") or "default")
+        _set_combo_values(self.load_mode, ["default", "none", "mmap", "mlock", "dio"],
+                          str(cfg.get("default_load_mode") or "default") or "default")
         self.host.set_text(str(cfg.get("default_host", "127.0.0.1")))
         self.port.set_value(int(cfg.get("default_port", 9898) or 9898))
         self.alias.set_text(str(cfg.get("alias", "")))
@@ -967,23 +1250,26 @@ class ServerView(Gtk.Box):
     # -- model chooser ---------------------------------------------------
 
     def set_models(self, models: list[core.ModelRef], last_model: str = "") -> None:
-        self.model_combo.remove_all()
-        self._paths = [str(m.path) for m in models]
-        for m in models:
-            self.model_combo.append_text(m.name)
+        self._loading_models = True
+        try:
+            self._paths = [str(m.path) for m in models]
+            self.model_row.set_model(Gtk.StringList.new([m.name for m in models]))
+            if models:
+                index = self._paths.index(last_model) if last_model in self._paths else 0
+                self.model_row.set_selected(index)
+        finally:
+            self._loading_models = False
         if models:
-            idx = self._paths.index(last_model) if last_model in self._paths else 0
-            self.model_combo.set_active(idx)
+            self._on_model_changed()
 
     def select_model_path(self, path: str) -> None:
-        idx = self.model_combo.get_model()
-        for i, p in enumerate(self._paths):
-            if p == path:
-                self.model_combo.set_active(i)
+        for i, candidate in enumerate(self._paths):
+            if candidate == path:
+                self.model_row.set_selected(i)
                 return
 
-    def _on_moe_toggled(self, btn: Gtk.ToggleButton) -> None:
-        if btn is self.mmproj or btn is self.mtp:
+    def _on_moe_toggled(self, row: Adw.SwitchRow, _pspec: Any) -> None:
+        if row is self.mmproj or row is self.mtp:
             model = self._current_model()
             info = getattr(model, "_info", None) if model else None
             if model is not None:
@@ -991,12 +1277,14 @@ class ServerView(Gtk.Box):
         self._update_preview()
 
     def _on_model_changed(self, *_: Any) -> None:
+        if self._loading_models:
+            return
         model = self._current_model()
         if model is None:
             return
         info = getattr(model, "_info", None)
         if not self.alias.get_text().strip():
-            self.alias.set_placeholder_text(model.path.stem)
+            self.alias.set_tooltip_text(f"default: {model.path.stem}")
         if info and info.context_length:
             self.ctx.set_tooltip_text(f"model max context = {info.context_length}")
         self._apply_model_preset(model)
@@ -1012,8 +1300,10 @@ class ServerView(Gtk.Box):
                 self._reset_preset_fields()
             return
         self._preset_keys = set(preset)
-        opts = core.apply_preset(self._collect_opts("web"), preset)
-        self.apply_options(opts)
+        current = self._collect_opts("web")
+        if current is None:
+            return
+        self.apply_options(core.apply_preset(current, preset))
 
     def _reset_preset_fields(self) -> None:
         cfg = self.win.cfg
@@ -1022,14 +1312,16 @@ class ServerView(Gtk.Box):
         self.ncmoe.set_value(int(cfg.get("default_ncmoe", 0) or 0))
         self.cpu_moe.set_active(bool(cfg.get("default_cpu_moe", False)))
         self.ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
-        _set_combo_value(self.flash_attn, str(cfg.get("default_flash_attn") or "auto"))
-        _set_combo_value(self.ctk, str(cfg.get("default_ctk") or ""))
-        _set_combo_value(self.ctv, str(cfg.get("default_ctv") or ""))
+        _set_combo_values(self.flash_attn, ["auto", "on", "off"],
+                          str(cfg.get("default_flash_attn") or "auto"))
+        self.ctk.set_text(str(cfg.get("default_ctk") or ""))
+        self.ctv.set_text(str(cfg.get("default_ctv") or ""))
         self.mtp.set_active(bool(cfg.get("default_mtp", False)))
         self.mtp_n_max.set_value(int(cfg.get("default_mtp_n_max", 2) or 2))
         self.moe_cache_mib.set_value(int(cfg.get("default_moe_cache_mib", 0) or 0))
         self.moe_cache_cpu_share.set_value(float(cfg.get("default_moe_cache_cpu_share", 0.0) or 0.0))
-        _set_combo_value(self.load_mode, str(cfg.get("default_load_mode") or "default") or "default")
+        _set_combo_values(self.load_mode, ["default", "none", "mmap", "mlock", "dio"],
+                          str(cfg.get("default_load_mode") or "default") or "default")
 
     def _suggest_ncmoe(self, model: core.ModelRef, info: core.ModelInfo | None) -> None:
         """Prefill -ncmoe when the MoE model cannot fully fit in free VRAM."""
@@ -1071,7 +1363,7 @@ class ServerView(Gtk.Box):
         return extra
 
     def _current_model(self) -> core.ModelRef | None:
-        active = self.model_combo.get_active()
+        active = self.model_row.get_selected()
         if active < 0 or active >= len(self._paths):
             return None
         return self.win.models_view._selected_model_by_path(self._paths[active])
@@ -1080,7 +1372,7 @@ class ServerView(Gtk.Box):
 
     def apply_options(self, opts: core.LaunchOptions) -> None:
         self.select_model_path(str(opts.model.path))
-        self.mode_combo.set_active(0 if opts.mode == "web" else 1)
+        self.mode_row.set_selected(0 if opts.mode == "web" else 1)
         self.ngl.set_value(opts.ngl)
         self.ncmoe.set_value(opts.ncmoe)
         self.cpu_moe.set_active(opts.cpu_moe)
@@ -1088,11 +1380,12 @@ class ServerView(Gtk.Box):
         self.mtp_n_max.set_value(opts.mtp_n_max)
         self.moe_cache_mib.set_value(opts.moe_cache_mib)
         self.moe_cache_cpu_share.set_value(opts.moe_cache_cpu_share)
-        _set_combo_value(self.load_mode, opts.load_mode or "default")
+        _set_combo_values(self.load_mode, ["default", "none", "mmap", "mlock", "dio"],
+                          opts.load_mode or "default")
         self.ctx.set_value(opts.ctx)
-        _set_combo_value(self.flash_attn, opts.flash_attn or "auto")
-        _set_combo_value(self.ctk, opts.ctk)
-        _set_combo_value(self.ctv, opts.ctv)
+        _set_combo_values(self.flash_attn, ["auto", "on", "off"], opts.flash_attn or "auto")
+        self.ctk.set_text(opts.ctk)
+        self.ctv.set_text(opts.ctv)
         self.host.set_text(opts.host)
         self.port.set_value(opts.port)
         self.alias.set_text(opts.alias)
@@ -1105,6 +1398,7 @@ class ServerView(Gtk.Box):
         if model is None:
             return None
         extra = self.extra.get_text().split()
+        load_mode = _combo_values(self.load_mode)
         return core.LaunchOptions(
             mode=mode,
             model=model,
@@ -1117,14 +1411,14 @@ class ServerView(Gtk.Box):
             ncmoe=int(self.ncmoe.get_value()),
             cpu_moe=self.cpu_moe.get_active(),
             ctx=int(self.ctx.get_value()),
-            flash_attn=_combo_value(self.flash_attn) or "auto",
-            ctk=_combo_value(self.ctk),
-            ctv=_combo_value(self.ctv),
+            flash_attn=_combo_values(self.flash_attn) or "auto",
+            ctk=self.ctk.get_text().strip(),
+            ctv=self.ctv.get_text().strip(),
             mtp=self.mtp.get_active() and self.mtp.get_sensitive(),
             mtp_n_max=int(self.mtp_n_max.get_value()),
             moe_cache_mib=int(self.moe_cache_mib.get_value()),
             moe_cache_cpu_share=round(float(self.moe_cache_cpu_share.get_value()), 2),
-            load_mode="" if _combo_value(self.load_mode) in ("", "default") else _combo_value(self.load_mode),
+            load_mode="" if load_mode in ("", "default") else load_mode,
             alias=self.alias.get_text().strip(),
             api_key=self.api_key.get_text().strip(),
             use_mmproj=self.mmproj.get_active(),
@@ -1132,7 +1426,7 @@ class ServerView(Gtk.Box):
         )
 
     def _update_preview(self) -> None:
-        opts = self._collect_opts("web" if self.mode_combo.get_active() == 0 else "cli")
+        opts = self._collect_opts("web" if self.mode_row.get_selected() == 0 else "cli")
         if opts is None:
             self.cmd_preview.set_text("")
             return
@@ -1158,35 +1452,43 @@ class ServerView(Gtk.Box):
         self.win.run_cli(opts)
 
     def _on_open_clicked(self, *_: Any) -> None:
-        self.win.open_url(self.open_btn.get_uri())
+        if self._url:
+            self.win.open_url(self._url)
 
     # -- status ----------------------------------------------------------
 
     def set_running(self, running: bool, url: str) -> None:
         self.start_btn.set_sensitive(not running)
         if running:
-            self.banner.set_markup(f"<b>Starting server...</b> {html.escape(url)}")
+            text = f"Starting server... {url}"
+            self.status_spinner.start()
         elif url:
-            self.banner.set_markup(f"<b>Ready</b> {html.escape(url)}")
+            text = f"Ready {url}"
+            self.status_spinner.stop()
         else:
-            self.banner.set_text("Idle. Press Start to launch llama-server.")
+            text = "Idle. Press Start to launch llama-server."
+            self.status_spinner.stop()
+        self.status_text.set_text(text)
+        self.status_text.set_tooltip_text(text)
 
     def start_health_probe(self, url: str, *, open_browser: bool) -> None:
         if self._probe_source is not None:
             GLib.source_remove(self._probe_source)
         self._opened = False
+        self._url = url
         deadline = time.time() + 300
 
         def tick() -> bool:
             if time.time() > deadline:
                 self._probe_source = None
-                self.banner.set_markup("<b>Timed out waiting for server</b>")
+                self.status_text.set_text("Timed out waiting for server")
+                self.status_text.set_tooltip_text("Timed out waiting for server")
+                self.status_spinner.stop()
                 return False
             reachable, status = core.probe_health(url)
             if reachable and status == "ok":
                 self._probe_source = None
                 self.set_running(False, url)
-                self.open_btn.set_uri(url)
                 self.open_btn.set_sensitive(True)
                 self.win.set_status("server ready", "lm-ok")
                 self.log.line(f"server ready: {url}  (/v1 for OpenAI API)", "ok")
@@ -1195,7 +1497,9 @@ class ServerView(Gtk.Box):
                     self.win.open_url(url)
                 return False
             label = "loading model..." if status in ("loading", "down") else status
-            self.banner.set_markup(f"<b>Starting server...</b> {html.escape(url)} ({html.escape(label)})")
+            text = f"Starting server... {url} ({label})"
+            self.status_text.set_text(text)
+            self.status_text.set_tooltip_text(text)
             return True
 
         self._probe_source = GLib.timeout_add_seconds(1, tick)
@@ -1203,8 +1507,8 @@ class ServerView(Gtk.Box):
     # -- recent history --------------------------------------------------
 
     def refresh_recent(self) -> None:
-        for child in self.recent_box.get_children():
-            child.destroy()
+        for row in list(self.recent_group):
+            self.recent_group.remove(row)
         seen: set[str] = set()
         for item in (self.win.app.hist.get("launches") or [])[:6]:
             path = item.get("model", "")
@@ -1212,17 +1516,18 @@ class ServerView(Gtk.Box):
                 continue
             seen.add(path)
             name = Path(path).name
-            btn = Gtk.Button(label=f"{name}  ({item.get('mode', '?')})")
-            btn.set_relief(Gtk.ReliefStyle.NONE)
-            btn.set_halign(Gtk.Align.START)
-            btn.set_tooltip_text(path)
-            btn.connect("clicked", lambda _b, p=path: self._launch_recent(p))
-            self.recent_box.pack_start(btn, False, False, 0)
+            row = Adw.ActionRow(title=name, subtitle=str(item.get("mode", "?")))
+            row.set_activatable(True)
+            row.set_tooltip_text(path)
+            row.connect("activated", lambda _r, p=path: self._launch_recent(p))
+            self.recent_group.add(row)
         if not seen:
-            lbl = Gtk.Label(label="(no history yet)", xalign=0.0)
-            lbl.get_style_context().add_class("dim-label")
-            self.recent_box.pack_start(lbl, False, False, 0)
-        self.recent_box.show_all()
+            row = Adw.PreferencesRow()
+            label = Gtk.Label(label="(no history yet)", xalign=0.0)
+            label.add_css_class("dim-label")
+            label.set_margin_start(12)
+            row.set_child(label)
+            self.recent_group.add(row)
 
     def _launch_recent(self, path: str) -> None:
         self.select_model_path(path)
@@ -1238,65 +1543,85 @@ class BuildView(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.win = win
 
-        pane = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-        pane.set_position(380)
+        prefs = Adw.PreferencesPage()
+        prefs.set_vexpand(True)
 
-        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        left.set_border_width(10)
-        title = Gtk.Label(label="pull-merge-build.sh", xalign=0.0)
-        title.get_style_context().add_class("lm-title")
-        left.pack_start(title, False, False, 0)
+        repo_group = Adw.PreferencesGroup(title="Repository")
+        self.git_row = Adw.ActionRow(title="Git")
+        self.git_row.set_subtitle("?")
+        repo_group.add(self.git_row)
+        self.upstream = _entry_row("Upstream branch (default: master)")
+        repo_group.add(self.upstream)
+        self.target = _entry_row("Target branch (default: current)")
+        repo_group.add(self.target)
+        self.cuda_arch = _entry_row("CUDA arch (default: 120)")
+        repo_group.add(self.cuda_arch)
+        self.jobs = _spin_row("Jobs (-j)", 0, 256, 1, "0 = nproc")
+        repo_group.add(self.jobs)
+        self.build_dir = _entry_row("Build dir (default: build)")
+        repo_group.add(self.build_dir)
+        self.clean = _switch_row("--clean (full rebuild)")
+        repo_group.add(self.clean)
+        repo_group.set_description(
+            "Uses local-manager/pull-merge-build.sh. Stop sends SIGTERM to the script and its children."
+        )
+        prefs.add(repo_group)
 
-        self.git_label = Gtk.Label(xalign=0.0)
-        self.git_label.set_line_wrap(True)
-        self.git_label.get_style_context().add_class("dim-label")
-        left.pack_start(self.git_label, False, False, 0)
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        sidebar_title = Gtk.Label(label="Build options", xalign=0.0)
+        sidebar_title.add_css_class("title-4")
+        sidebar_title.set_margin_start(18)
+        sidebar_title.set_margin_end(18)
+        sidebar_title.set_margin_top(12)
+        sidebar_title.set_margin_bottom(2)
+        sidebar.append(sidebar_title)
+        sidebar.append(prefs)
 
-        self.upstream = Gtk.Entry()
-        self.upstream.set_placeholder_text("master")
-        left.pack_start(_field_row("Upstream branch", self.upstream, "default: master"), False, False, 0)
-
-        self.target = Gtk.Entry()
-        self.target.set_placeholder_text("(current branch)")
-        left.pack_start(_field_row("Target branch", self.target, "default: script default"), False, False, 0)
-
-        self.cuda_arch = Gtk.Entry()
-        self.cuda_arch.set_placeholder_text("120")
-        left.pack_start(_field_row("CUDA arch", self.cuda_arch, "default: 120"), False, False, 0)
-
-        self.jobs = Gtk.SpinButton.new_with_range(0, 256, 1)
-        self.jobs.set_tooltip_text("0 = nproc")
-        left.pack_start(_field_row("Jobs -j", self.jobs), False, False, 0)
-
-        self.build_dir = Gtk.Entry()
-        self.build_dir.set_placeholder_text("build")
-        left.pack_start(_field_row("Build dir", self.build_dir), False, False, 0)
-
-        self.clean = Gtk.CheckButton(label="--clean  (full rebuild)")
-        left.pack_start(self.clean, False, False, 0)
-
-        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        buttons.set_margin_start(12)
+        buttons.set_margin_end(12)
+        buttons.set_margin_top(6)
+        buttons.set_margin_bottom(10)
         self.build_btn = Gtk.Button(label="Pull, merge & build")
-        self.build_btn.get_style_context().add_class("suggested-action")
+        self.build_btn.add_css_class("suggested-action")
+        self.build_btn.set_hexpand(True)
         self.build_btn.connect("clicked", lambda *_: self.win.start_build())
-        btns.pack_start(self.build_btn, True, True, 0)
+        buttons.append(self.build_btn)
         open_term = Gtk.Button(label="Open in terminal")
+        open_term.set_hexpand(True)
         open_term.connect("clicked", self._on_open_terminal)
-        btns.pack_start(open_term, True, True, 0)
-        left.pack_start(btns, False, False, 0)
+        buttons.append(open_term)
+        sidebar.append(buttons)
 
-        note = Gtk.Label(xalign=0.0)
-        note.set_line_wrap(True)
-        note.get_style_context().add_class("dim-label")
-        note.set_text("Uses local-manager/pull-merge-build.sh. Stop sends SIGTERM to the script and its children.")
-        left.pack_start(note, False, False, 0)
-        pane.pack1(left, resize=False, shrink=False)
+        strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        strip.set_margin_start(10)
+        strip.set_margin_end(10)
+        strip.set_margin_top(8)
+        strip.set_margin_bottom(2)
+        self.sidebar_toggle = Gtk.ToggleButton(label="Options")
+        self.sidebar_toggle.add_css_class("flat")
+        self.sidebar_toggle.set_tooltip_text("Show build options")
+        self.sidebar_toggle.set_visible(False)
+        strip.append(self.sidebar_toggle)
 
-        self.log = LogView()
-        self.log.title.set_text("build output")
-        pane.pack2(self.log, resize=True, shrink=False)
+        self.log = LogView("Build output")
+        self.log.set_vexpand(True)
 
-        self.pack_start(pane, True, True, 0)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        content.append(strip)
+        content.append(self.log)
+
+        self.split = Adw.OverlaySplitView(sidebar=sidebar, content=content)
+        self.split.set_sidebar_position(Gtk.PackType.START)
+        self.split.set_show_sidebar(True)
+        self.split.set_min_sidebar_width(340)
+        self.split.set_max_sidebar_width(460)
+        self.split.set_vexpand(True)
+        self.sidebar_toggle.bind_property(
+            "active", self.split, "show-sidebar",
+            GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE,
+        )
+        self.append(self.split)
 
     def build_spec(self) -> dict[str, Any]:
         return {
@@ -1309,7 +1634,7 @@ class BuildView(Gtk.Box):
         }
 
     def set_git_info(self, text: str) -> None:
-        self.git_label.set_text(f"repo: {text}")
+        self.git_row.set_subtitle(f"repo: {text}")
 
     def set_running(self, running: bool) -> None:
         self.build_btn.set_sensitive(not running)
@@ -1319,7 +1644,7 @@ class BuildView(Gtk.Box):
         if term is None:
             self.win._warn("No terminal emulator found.")
             return
-        _name, base = term
+        base = term[1]
         spec = self.build_spec()
         cmd, env = core.build_script_cmd(**spec)
         env_prefix = " ".join(f"{k}={v}" for k, v in env.items())
@@ -1334,161 +1659,185 @@ class BuildView(Gtk.Box):
 
 class SettingsView(Gtk.Box):
     def __init__(self, win: MainWindow) -> None:
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.win = win
-        self.set_border_width(12)
 
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        top.set_margin_start(18)
+        top.set_margin_end(18)
+        top.set_margin_top(12)
+        top.set_margin_bottom(4)
         title = Gtk.Label(label="Settings", xalign=0.0)
-        title.get_style_context().add_class("lm-title")
-        self.pack_start(title, False, False, 0)
+        title.add_css_class("title-2")
+        title.set_hexpand(True)
+        top.append(title)
 
-        grid = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        cfg = win.cfg
+        self.reload_btn = Gtk.Button(label="Reload")
+        self.reload_btn.set_tooltip_text("Reload from disk")
+        self.reload_btn.connect("clicked", self._on_reload)
+        top.append(self.reload_btn)
 
-        self.models_dir = Gtk.Entry()
-        self.models_dir.set_text(str(cfg.get("models_dir", "")))
-        grid.pack_start(_field_row("models_dir", self._with_browse(self.models_dir)), False, False, 0)
-
-        self.bin_dir = Gtk.Entry()
-        self.bin_dir.set_text(str(cfg.get("bin_dir", "")))
-        grid.pack_start(_field_row("bin_dir", self._with_browse(self.bin_dir)), False, False, 0)
-
-        self.default_host = Gtk.Entry()
-        self.default_host.set_text(str(cfg.get("default_host", "127.0.0.1")))
-        grid.pack_start(_field_row("default_host", self.default_host), False, False, 0)
-
-        self.default_port = Gtk.SpinButton.new_with_range(1, 65535, 1)
-        self.default_port.set_value(int(cfg.get("default_port", 9898) or 9898))
-        grid.pack_start(_field_row("default_port", self.default_port), False, False, 0)
-
-        self.default_ngl = Gtk.SpinButton.new_with_range(0, 999, 1)
-        self.default_ngl.set_value(int(cfg.get("default_ngl", 99) or 99))
-        grid.pack_start(_field_row("default_ngl", self.default_ngl), False, False, 0)
-
-        self.default_ctx = Gtk.SpinButton.new_with_range(0, 10_000_000, 512)
-        self.default_ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
-        grid.pack_start(_field_row("default_ctx", self.default_ctx), False, False, 0)
-
-        self.default_ncmoe = Gtk.SpinButton.new_with_range(0, 999, 1)
-        self.default_ncmoe.set_value(int(cfg.get("default_ncmoe", 0) or 0))
-        grid.pack_start(_field_row("default_ncmoe", self.default_ncmoe), False, False, 0)
-
-        self.default_cpu_moe = Gtk.CheckButton(label="default_cpu_moe")
-        self.default_cpu_moe.set_active(bool(cfg.get("default_cpu_moe", False)))
-        grid.pack_start(self.default_cpu_moe, False, False, 0)
-
-        self.default_flash_attn = Gtk.ComboBoxText()
-        for item in ("auto", "on", "off"):
-            self.default_flash_attn.append_text(item)
-        self.default_flash_attn.set_active(0)
-        _set_combo_value(self.default_flash_attn, str(cfg.get("default_flash_attn") or "auto"))
-        grid.pack_start(_field_row("default_flash_attn", self.default_flash_attn), False, False, 0)
-
-        self.default_ctk = Gtk.ComboBoxText.new_with_entry()
-        self.default_ctv = Gtk.ComboBoxText.new_with_entry()
-        for combo in (self.default_ctk, self.default_ctv):
-            for item in ("", "f16", "bf16", "q8_0", "q4_0"):
-                combo.append_text(item)
-        _set_combo_value(self.default_ctk, str(cfg.get("default_ctk") or ""))
-        _set_combo_value(self.default_ctv, str(cfg.get("default_ctv") or ""))
-        grid.pack_start(_field_row("default_ctk", self.default_ctk), False, False, 0)
-        grid.pack_start(_field_row("default_ctv", self.default_ctv), False, False, 0)
-
-        self.default_mtp = Gtk.CheckButton(label="default_mtp")
-        self.default_mtp.set_active(bool(cfg.get("default_mtp", False)))
-        grid.pack_start(self.default_mtp, False, False, 0)
-
-        self.default_mtp_n_max = Gtk.SpinButton.new_with_range(1, 8, 1)
-        self.default_mtp_n_max.set_value(int(cfg.get("default_mtp_n_max", 2) or 2))
-        grid.pack_start(_field_row("default_mtp_n_max", self.default_mtp_n_max), False, False, 0)
-
-        self.default_moe_cache_mib = Gtk.SpinButton.new_with_range(0, 200_000, 256)
-        self.default_moe_cache_mib.set_value(int(cfg.get("default_moe_cache_mib", 0) or 0))
-        grid.pack_start(_field_row("default_moe_cache_mib", self.default_moe_cache_mib), False, False, 0)
-
-        self.default_moe_cache_cpu_share = Gtk.SpinButton.new_with_range(0.0, 1.0, 0.05)
-        self.default_moe_cache_cpu_share.set_digits(2)
-        self.default_moe_cache_cpu_share.set_value(float(cfg.get("default_moe_cache_cpu_share", 0.0) or 0.0))
-        grid.pack_start(_field_row("default_moe_cache_cpu_share", self.default_moe_cache_cpu_share), False, False, 0)
-
-        self.default_load_mode = Gtk.ComboBoxText()
-        for item in ("", "none", "mmap", "mlock", "dio"):
-            self.default_load_mode.append_text(item)
-        _set_combo_value(self.default_load_mode, str(cfg.get("default_load_mode") or ""))
-        grid.pack_start(_field_row("default_load_mode", self.default_load_mode), False, False, 0)
-
-        presets = cfg.get("model_presets") or {}
-        self.presets_label = Gtk.Label(xalign=0.0)
-        self.presets_label.set_line_wrap(True)
-        self.presets_label.get_style_context().add_class("dim-label")
-        names = ", ".join(sorted(presets)) if isinstance(presets, dict) else ""
-        self.presets_label.set_text(f"model_presets: {names or '(none)'}")
-        grid.pack_start(self.presets_label, False, False, 0)
-
-        self.open_browser = Gtk.CheckButton(label="Open browser when server is ready")
-        self.open_browser.set_active(bool(cfg.get("open_browser", True)))
-        grid.pack_start(self.open_browser, False, False, 0)
-
-        self.skip_mmproj = Gtk.CheckButton(label="skip_mmproj")
-        self.skip_mmproj.set_active(bool(cfg.get("skip_mmproj", False)))
-        grid.pack_start(self.skip_mmproj, False, False, 0)
-
-        self.extra_server = Gtk.Entry()
-        self.extra_server.set_text(" ".join(str(x) for x in (cfg.get("extra_server_args") or [])))
-        grid.pack_start(_field_row("extra_server_args", self.extra_server), False, False, 0)
-
-        self.extra_cli = Gtk.Entry()
-        self.extra_cli.set_text(" ".join(str(x) for x in (cfg.get("extra_cli_args") or [])))
-        grid.pack_start(_field_row("extra_cli_args", self.extra_cli), False, False, 0)
-
-        self.pack_start(grid, False, False, 0)
-
-        self.path_label = Gtk.Label(xalign=0.0)
-        self.path_label.set_line_wrap(True)
-        self.path_label.get_style_context().add_class("dim-label")
-        self.path_label.set_text(f"config file: {win.app.cfg_path}")
-        self.pack_start(self.path_label, False, False, 6)
-
-        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        save = Gtk.Button(label="Save settings")
-        save.get_style_context().add_class("suggested-action")
-        save.connect("clicked", self._on_save)
-        btns.pack_start(save, False, False, 0)
-        reload_btn = Gtk.Button(label="Reload from disk")
-        reload_btn.connect("clicked", self._on_reload)
-        btns.pack_start(reload_btn, False, False, 0)
-        self.pack_start(btns, False, False, 0)
+        self.save_btn = Gtk.Button(label="Save settings")
+        self.save_btn.add_css_class("suggested-action")
+        self.save_btn.connect("clicked", self._on_save)
+        top.append(self.save_btn)
+        self.append(top)
 
         self.status = Gtk.Label(xalign=0.0)
-        self.status.get_style_context().add_class("dim-label")
-        self.pack_start(self.status, False, False, 0)
+        self.status.add_css_class("dim-label")
+        self.status.set_ellipsize(Pango.EllipsizeMode.END)
+        self.status.set_max_width_chars(60)
+        self.status.set_margin_start(18)
+        self.status.set_margin_end(18)
+        self.status.set_margin_bottom(4)
+        self.append(self.status)
 
-        info = Gtk.Label(xalign=0.0)
-        info.get_style_context().add_class("dim-label")
-        info.set_line_wrap(True)
-        info.set_text(f"repo: {core.REPO_ROOT}\nbuild script: {core.BUILD_SCRIPT}")
-        self.pack_start(info, False, False, 8)
+        prefs = Adw.PreferencesPage()
+        prefs.set_vexpand(True)
 
-    def _with_browse(self, entry: Gtk.Entry) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        box.pack_start(entry, True, True, 0)
-        btn = Gtk.Button.new_from_icon_name("folder-open-symbolic", Gtk.IconSize.BUTTON)
-        btn.connect("clicked", self._on_browse, entry)
-        box.pack_start(btn, False, False, 0)
-        return box
+        paths = Adw.PreferencesGroup(title="Paths")
+        self.models_dir = self._browse_row("models_dir")
+        paths.add(self.models_dir)
+        self.bin_dir = self._browse_row("bin_dir")
+        paths.add(self.bin_dir)
+        prefs.add(paths)
 
-    def _on_browse(self, _btn: Gtk.Button, entry: Gtk.Entry) -> None:
-        dialog = Gtk.FileChooserDialog(
-            title="Select folder", transient_for=self.win,
-            action=Gtk.FileChooserAction.SELECT_FOLDER,
+        defaults = Adw.PreferencesGroup(title="Server defaults")
+        self.default_host = _entry_row("default_host")
+        defaults.add(self.default_host)
+        self.default_port = _spin_row("default_port", 1, 65535, 1)
+        defaults.add(self.default_port)
+        self.default_ngl = _spin_row("default_ngl", 0, 999, 1)
+        defaults.add(self.default_ngl)
+        self.default_ctx = _spin_row("default_ctx", 0, 10_000_000, 512)
+        defaults.add(self.default_ctx)
+        self.default_ncmoe = _spin_row("default_ncmoe", 0, 999, 1)
+        defaults.add(self.default_ncmoe)
+        self.default_cpu_moe = _switch_row("default_cpu_moe")
+        defaults.add(self.default_cpu_moe)
+        prefs.add(defaults)
+
+        attention = Adw.PreferencesGroup(title="Attention and MTP")
+        self.default_flash_attn = Adw.ComboRow(title="default_flash_attn")
+        _set_combo_values(self.default_flash_attn, ["auto", "on", "off"], "auto")
+        attention.add(self.default_flash_attn)
+        self.default_ctk = _entry_row("default_ctk")
+        _add_suggestion_menu(self.default_ctk, ["", "f16", "bf16", "q8_0", "q4_0"])
+        attention.add(self.default_ctk)
+        self.default_ctv = _entry_row("default_ctv")
+        _add_suggestion_menu(self.default_ctv, ["", "f16", "bf16", "q8_0", "q4_0"])
+        attention.add(self.default_ctv)
+        self.default_mtp = _switch_row("default_mtp")
+        attention.add(self.default_mtp)
+        self.default_mtp_n_max = _spin_row("default_mtp_n_max", 1, 8, 1)
+        attention.add(self.default_mtp_n_max)
+        prefs.add(attention)
+
+        cache = Adw.PreferencesGroup(title="MoE cache")
+        self.default_moe_cache_mib = _spin_row("default_moe_cache_mib", 0, 200_000, 256)
+        cache.add(self.default_moe_cache_mib)
+        self.default_moe_cache_cpu_share = _spin_row(
+            "default_moe_cache_cpu_share", 0.0, 1.0, 0.05, digits=2
         )
-        dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
-        current = entry.get_text().strip()
+        cache.add(self.default_moe_cache_cpu_share)
+        self.default_load_mode = Adw.ComboRow(title="default_load_mode")
+        _set_combo_values(self.default_load_mode, ["", "none", "mmap", "mlock", "dio"], "")
+        cache.add(self.default_load_mode)
+        prefs.add(cache)
+
+        behavior = Adw.PreferencesGroup(title="Behavior")
+        self.open_browser = _switch_row("Open browser when server is ready")
+        behavior.add(self.open_browser)
+        self.skip_mmproj = _switch_row("skip_mmproj")
+        behavior.add(self.skip_mmproj)
+        prefs.add(behavior)
+
+        extras = Adw.PreferencesGroup(title="Extra arguments")
+        self.extra_server = _entry_row("extra_server_args")
+        extras.add(self.extra_server)
+        self.extra_cli = _entry_row("extra_cli_args")
+        extras.add(self.extra_cli)
+        prefs.add(extras)
+
+        presets = Adw.PreferencesGroup(title="Presets")
+        self.presets_row = Adw.ActionRow(title="model_presets")
+        self.presets_row.set_subtitle_selectable(True)
+        presets.add(self.presets_row)
+        prefs.add(presets)
+
+        about = Adw.PreferencesGroup(title="About")
+        self.config_row = Adw.ActionRow(title="Config file")
+        self.config_row.set_subtitle_selectable(True)
+        about.add(self.config_row)
+        self.repo_row = Adw.ActionRow(title="Repository")
+        self.repo_row.set_subtitle_selectable(True)
+        about.add(self.repo_row)
+        self.script_row = Adw.ActionRow(title="Build script")
+        self.script_row.set_subtitle_selectable(True)
+        about.add(self.script_row)
+        prefs.add(about)
+
+        self.append(prefs)
+
+        self.config_row.set_subtitle(str(win.app.cfg_path))
+        self.repo_row.set_subtitle(str(core.REPO_ROOT))
+        self.script_row.set_subtitle(str(core.BUILD_SCRIPT))
+        self._populate(win.cfg)
+
+    def _browse_row(self, title: str) -> Adw.EntryRow:
+        row = Adw.EntryRow(title=title)
+        btn = Gtk.Button(icon_name="folder-open-symbolic")
+        btn.add_css_class("flat")
+        btn.set_tooltip_text("Select folder")
+        btn.connect("clicked", lambda *_: self._choose_folder(row))
+        row.add_suffix(btn)
+        return row
+
+    def _choose_folder(self, row: Adw.EntryRow) -> None:
+        dialog = Gtk.FileDialog()
+        dialog.set_title("Select folder")
+        current = row.get_text().strip()
         if current and Path(current).is_dir():
-            dialog.set_current_folder(current)
-        if dialog.run() == Gtk.ResponseType.OK:
-            entry.set_text(dialog.get_filename())
-        dialog.destroy()
+            dialog.set_initial_folder(Gio.File.new_for_path(current))
+
+        def done(source: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+            try:
+                folder = source.select_folder_finish(result)
+            except GLib.Error:
+                return
+            if folder is not None:
+                row.set_text(folder.get_path() or "")
+
+        dialog.select_folder(self.win, None, done)
+
+    def _populate(self, cfg: dict[str, Any]) -> None:
+        self.models_dir.set_text(str(cfg.get("models_dir", "")))
+        self.bin_dir.set_text(str(cfg.get("bin_dir", "")))
+        self.default_host.set_text(str(cfg.get("default_host", "127.0.0.1")))
+        self.default_port.set_value(int(cfg.get("default_port", 9898) or 9898))
+        self.default_ngl.set_value(int(cfg.get("default_ngl", 99) or 99))
+        self.default_ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
+        self.default_ncmoe.set_value(int(cfg.get("default_ncmoe", 0) or 0))
+        self.default_cpu_moe.set_active(bool(cfg.get("default_cpu_moe", False)))
+        _set_combo_values(self.default_flash_attn, ["auto", "on", "off"],
+                          str(cfg.get("default_flash_attn") or "auto"))
+        self.default_ctk.set_text(str(cfg.get("default_ctk") or ""))
+        self.default_ctv.set_text(str(cfg.get("default_ctv") or ""))
+        self.default_mtp.set_active(bool(cfg.get("default_mtp", False)))
+        self.default_mtp_n_max.set_value(int(cfg.get("default_mtp_n_max", 2) or 2))
+        self.default_moe_cache_mib.set_value(int(cfg.get("default_moe_cache_mib", 0) or 0))
+        self.default_moe_cache_cpu_share.set_value(
+            float(cfg.get("default_moe_cache_cpu_share", 0.0) or 0.0)
+        )
+        _set_combo_values(self.default_load_mode, ["", "none", "mmap", "mlock", "dio"],
+                          str(cfg.get("default_load_mode") or ""))
+        self.open_browser.set_active(bool(cfg.get("open_browser", True)))
+        self.skip_mmproj.set_active(bool(cfg.get("skip_mmproj", False)))
+        self.extra_server.set_text(" ".join(str(x) for x in (cfg.get("extra_server_args") or [])))
+        self.extra_cli.set_text(" ".join(str(x) for x in (cfg.get("extra_cli_args") or [])))
+        presets = cfg.get("model_presets") or {}
+        names = ", ".join(sorted(presets)) if isinstance(presets, dict) else ""
+        self.presets_row.set_subtitle(names or "(none)")
 
     def _on_save(self, *_: Any) -> None:
         cfg = dict(self.win.app.cfg)
@@ -1500,14 +1849,16 @@ class SettingsView(Gtk.Box):
             "default_ngl": int(self.default_ngl.get_value()),
             "default_ncmoe": int(self.default_ncmoe.get_value()),
             "default_cpu_moe": self.default_cpu_moe.get_active(),
-            "default_flash_attn": _combo_value(self.default_flash_attn) or "auto",
-            "default_ctk": _combo_value(self.default_ctk),
-            "default_ctv": _combo_value(self.default_ctv),
+            "default_flash_attn": _combo_values(self.default_flash_attn) or "auto",
+            "default_ctk": self.default_ctk.get_text().strip(),
+            "default_ctv": self.default_ctv.get_text().strip(),
             "default_mtp": self.default_mtp.get_active(),
             "default_mtp_n_max": int(self.default_mtp_n_max.get_value()),
             "default_moe_cache_mib": int(self.default_moe_cache_mib.get_value()),
-            "default_moe_cache_cpu_share": round(float(self.default_moe_cache_cpu_share.get_value()), 2),
-            "default_load_mode": _combo_value(self.default_load_mode),
+            "default_moe_cache_cpu_share": round(
+                float(self.default_moe_cache_cpu_share.get_value()), 2
+            ),
+            "default_load_mode": _combo_values(self.default_load_mode),
             "default_ctx": int(self.default_ctx.get_value()),
             "open_browser": self.open_browser.get_active(),
             "skip_mmproj": self.skip_mmproj.get_active(),
@@ -1517,45 +1868,25 @@ class SettingsView(Gtk.Box):
         self.win.app.cfg = cfg
         self.win.cfg = cfg
         try:
-            path = core.save_config(cfg)
+            path = core.save_config(cfg, self.win.app.cfg_path)
         except OSError as exc:
             self.status.set_text(f"save failed: {exc}")
+            self.status.set_tooltip_text(self.status.get_text())
             return
         self.status.set_text(f"saved -> {path}")
+        self.status.set_tooltip_text(self.status.get_text())
         self.win.set_status("settings saved", "lm-ok")
+        self.win.toast("Settings saved")
         self.win.refresh_models()
 
     def _on_reload(self, *_: Any) -> None:
-        cfg, path = core.load_config()
+        cfg, path = core.load_config(self.win.app.cfg_path)
         self.win.app.cfg = cfg
         self.win.cfg = cfg
-        self.win.server_view.apply_options  # keep ref
-        # repopulate
-        self.models_dir.set_text(str(cfg.get("models_dir", "")))
-        self.bin_dir.set_text(str(cfg.get("bin_dir", "")))
-        self.default_host.set_text(str(cfg.get("default_host", "127.0.0.1")))
-        self.default_port.set_value(int(cfg.get("default_port", 9898) or 9898))
-        self.default_ngl.set_value(int(cfg.get("default_ngl", 99) or 99))
-        self.default_ncmoe.set_value(int(cfg.get("default_ncmoe", 0) or 0))
-        self.default_cpu_moe.set_active(bool(cfg.get("default_cpu_moe", False)))
-        self.default_flash_attn.set_active(0)
-        _set_combo_value(self.default_flash_attn, str(cfg.get("default_flash_attn") or "auto"))
-        _set_combo_value(self.default_ctk, str(cfg.get("default_ctk") or ""))
-        _set_combo_value(self.default_ctv, str(cfg.get("default_ctv") or ""))
-        self.default_mtp.set_active(bool(cfg.get("default_mtp", False)))
-        self.default_mtp_n_max.set_value(int(cfg.get("default_mtp_n_max", 2) or 2))
-        self.default_moe_cache_mib.set_value(int(cfg.get("default_moe_cache_mib", 0) or 0))
-        self.default_moe_cache_cpu_share.set_value(float(cfg.get("default_moe_cache_cpu_share", 0.0) or 0.0))
-        _set_combo_value(self.default_load_mode, str(cfg.get("default_load_mode") or ""))
-        presets = cfg.get("model_presets") or {}
-        names = ", ".join(sorted(presets)) if isinstance(presets, dict) else ""
-        self.presets_label.set_text(f"model_presets: {names or '(none)'}")
-        self.default_ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
-        self.open_browser.set_active(bool(cfg.get("open_browser", True)))
-        self.skip_mmproj.set_active(bool(cfg.get("skip_mmproj", False)))
-        self.extra_server.set_text(" ".join(str(x) for x in (cfg.get("extra_server_args") or [])))
-        self.extra_cli.set_text(" ".join(str(x) for x in (cfg.get("extra_cli_args") or [])))
+        self._populate(cfg)
         self.status.set_text(f"reloaded from {path}")
+        self.status.set_tooltip_text(self.status.get_text())
+        self.win.toast("Settings reloaded")
         self.win.refresh_models()
 
 

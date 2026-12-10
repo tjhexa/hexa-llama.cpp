@@ -1,6 +1,6 @@
 # local-manager-ui
 
-GTK3 desktop front-end for [`local-manager`](../local-manager). It wraps the two
+GTK4 + libadwaita desktop front-end for [`local-manager`](../local-manager). It wraps the two
 things the CLI does by hand:
 
 - **`local-manager/run`** - pick a local GGUF, launch `llama-server` (web) or
@@ -10,12 +10,13 @@ things the CLI does by hand:
 
 Everything runs asynchronously: subprocess output is streamed from a worker
 thread and dispatched to the UI through `GLib.idle_add`, so the window never
-blocks. No pip dependencies - only PyGObject/GTK3 from the distro.
+blocks. No pip dependencies - only PyGObject, GTK4 and libadwaita from the
+distro.
 
 ## Requirements
 
 ```bash
-sudo apt install python3-gi gir1.2-gtk-3.0
+sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
 ```
 
 ## Quick start
@@ -38,11 +39,16 @@ PYTHONPATH=local-manager-ui python3 -m llama_manager_ui
 | **Models** | Filterable list of `.gguf` files with quant/size/context/est. VRAM. Split models (`-00001-of-00002`) are listed once and sized by their total. Details pane shows arch, RoPE, MoE, shard count, mmproj. Buttons: load into Server tab, launch web, launch CLI, copy path. The launch buttons use the current Server tab options (`-ngl`, `-ncmoe`, `-c`, `-fa`, KV types), so tune once there. |
 | **Server** | Launch options (model, mode, `-ngl`, `-ncmoe`, `--cpu-moe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, `--load-mode`, `-c`, `-fa`, `-ctk`/`-ctv`, mmproj, MTP draft, host, port, alias, API key, extra args) with a live command preview. `-ncmoe` is prefilled from free VRAM when a MoE model does not fit, the MTP checkbox is enabled only for models that carry a nextn head, and a `model_presets` entry is applied when its model is selected. Start streams logs; health probe flips to **Ready** and enables **Open web UI**. Recent launches are one click away. |
 | **Build** | Controls for `pull-merge-build.sh` (upstream/target branch, CUDA arch, jobs, build dir, `--clean`). Streamed build log, Stop button, or **Open in terminal**. |
-| **Settings** | Edits `config.json`: `models_dir`, `bin_dir`, launch defaults (`default_ngl`, `default_ncmoe`, `default_cpu_moe`, `default_flash_attn`, `default_ctk`, `default_ctv`, `default_mtp`, `default_mtp_n_max`, `default_moe_cache_mib`, `default_moe_cache_cpu_share`, `default_load_mode`, `default_ctx`), the configured `model_presets`, browser, extra args. Saved to `local-manager-ui/config.json`. |
+| **Settings** | Edits `config.json`: `models_dir`, `bin_dir`, launch defaults (`default_ngl`, `default_ncmoe`, `default_cpu_moe`, `default_flash_attn`, `default_ctk`, `default_ctv`, `default_mtp`, `default_mtp_n_max`, `default_moe_cache_mib`, `default_moe_cache_cpu_share`, `default_load_mode`, `default_ctx`), the configured `model_presets`, browser, extra args. Saved to the active config file (`local-manager-ui/config.json` unless `--config` was given). |
 
-The header shows the active job with a **Stop** button (sends `SIGTERM` to the
-whole process group) and the current git branch/HEAD. A moon button toggles the
-dark theme.
+The header shows the page switcher, the current git branch/status, the active
+job with a **Stop** button (sends `SIGTERM` to the whole process group), and a
+sun/moon button that toggles the dark theme.
+
+At narrow window sizes the page switcher becomes a dropdown, the Models details
+pane and the Server/Build option panes collapse into an overlay, and the
+**Details** / **Options** button opens them. Every page scrolls, so the window
+can be resized down to 420x300 or maximized without clipping controls.
 
 ## Model presets and the MoE cache
 
@@ -63,8 +69,9 @@ Leave `--moe-cache-cpu-share` at 0.
 `config.json` and `history.json` are machine-local and git-ignored.
 
 - On first run, config is loaded from `local-manager/config.json` if present, so
-  the UI starts with the same paths as the CLI. Saving writes to
-  `local-manager-ui/config.json` (the CLI config is left untouched).
+  the UI starts with the same paths as the CLI. Saving writes to the active
+  config file, `local-manager-ui/config.json` by default or the path passed with
+  `--config` (the CLI config is left untouched).
 - History is read from `local-manager/history.json` and written to
   `local-manager-ui/history.json`.
 - Copy `config.example.json` to `config.json` to start from a template.
@@ -78,7 +85,7 @@ local-manager-ui/
   llama_manager_ui/
     __main__.py            argparse entry point
     core.py                config, GGUF reader, command build, async process control
-    gtk_ui.py              GTK3 window, tabs, live log view
+    gtk_ui.py              GTK4/libadwaita window, adaptive pages, live log view
 ```
 
 ## Notes
