@@ -36,6 +36,9 @@ class LaunchOptions:
     ctv: str = ""  # KV cache type V
     mtp: bool = False  # built-in MTP head as draft (same model)
     mtp_n_max: int = 2
+    moe_cache_mib: int = 0  # --moe-cache-mib: GPU cache for CPU-resident MoE experts
+    moe_cache_cpu_share: float = 0.0
+    load_mode: str = ""  # --load-mode: none, mmap, mlock, dio; empty = default
     alias: str = ""
     api_key: str = ""
     open_browser: bool = True
@@ -145,6 +148,7 @@ def build_command(opts: LaunchOptions) -> list[str]:
         if opts.ctx and opts.ctx > 0:
             cmd.extend(["-c", str(opts.ctx)])
         cmd.extend(_moe_args(opts))
+        cmd.extend(_cache_args(opts))
         cmd.extend(_attn_args(opts))
         cmd.extend(_spec_args(opts))
         alias = opts.alias.strip() or opts.model.path.stem
@@ -168,6 +172,7 @@ def build_command(opts: LaunchOptions) -> list[str]:
     if opts.ctx and opts.ctx > 0:
         cmd.extend(["-c", str(opts.ctx)])
     cmd.extend(_moe_args(opts))
+    cmd.extend(_cache_args(opts))
     cmd.extend(_attn_args(opts))
     cmd.extend(_spec_args(opts))
 
@@ -224,6 +229,17 @@ def _model_has_mtp(model: Any) -> bool:
     info = getattr(model, "info", None)
     nextn = getattr(info, "nextn_layers", None)
     return bool(nextn)
+
+
+def _cache_args(opts: LaunchOptions) -> list[str]:
+    args: list[str] = []
+    if opts.moe_cache_mib > 0:
+        args.extend(["--moe-cache-mib", str(opts.moe_cache_mib)])
+        if opts.moe_cache_cpu_share > 0:
+            args.extend(["--moe-cache-cpu-share", f"{opts.moe_cache_cpu_share:.2f}"])
+    if opts.load_mode:
+        args.extend(["--load-mode", opts.load_mode])
+    return args
 
 
 def _spec_args(opts: LaunchOptions) -> list[str]:
@@ -355,6 +371,8 @@ def record_launch(hist: dict[str, Any], opts: LaunchOptions) -> dict[str, Any]:
             "ctk": opts.ctk,
             "ctv": opts.ctv,
             "mtp": opts.mtp,
+            "moe_cache_mib": opts.moe_cache_mib,
+            "load_mode": opts.load_mode,
             "ctx": opts.ctx,
         },
     )

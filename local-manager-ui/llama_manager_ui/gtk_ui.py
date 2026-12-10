@@ -688,6 +688,12 @@ class ModelsView(Gtk.Box):
                 opts.alias = ""
             extra_key = "extra_server_args" if mode == "web" else "extra_cli_args"
             opts.extra_args = [str(x) for x in (self.win.cfg.get(extra_key) or [])]
+            preset = core.model_preset(self.win.cfg, model.path)
+            if preset:
+                return core.apply_preset(opts, preset)
+            if server_model is not model and self.win.server_view._preset_keys:
+                # the Server tab still holds another model's preset values
+                return core.reset_preset_fields(opts, self.win.cfg)
             return opts
         return core.LaunchOptions(
             mode=mode,
@@ -706,6 +712,9 @@ class ModelsView(Gtk.Box):
             ctv=str(self.win.cfg.get("default_ctv") or ""),
             mtp=bool(self.win.cfg.get("default_mtp", False)),
             mtp_n_max=int(self.win.cfg.get("default_mtp_n_max", 2) or 2),
+            moe_cache_mib=int(self.win.cfg.get("default_moe_cache_mib", 0) or 0),
+            moe_cache_cpu_share=float(self.win.cfg.get("default_moe_cache_cpu_share", 0.0) or 0.0),
+            load_mode=str(self.win.cfg.get("default_load_mode") or ""),
             alias=str(self.win.cfg.get("alias", "")),
             api_key=str(self.win.cfg.get("api_key", "")),
             use_mmproj=not bool(self.win.cfg.get("skip_mmproj", False)),
@@ -757,6 +766,7 @@ class ServerView(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.win = win
         self._probe_source: int | None = None
+        self._preset_keys: set[str] = set()
 
         pane = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         pane.set_position(380)
@@ -839,6 +849,40 @@ class ServerView(Gtk.Box):
             False, False, 0,
         )
 
+        self.moe_cache_mib = Gtk.SpinButton.new_with_range(0, 200_000, 256)
+        left.pack_start(
+            _field_row(
+                "MoE expert cache -moe-cache-mib",
+                self.moe_cache_mib,
+                "VRAM cache for CPU-resident experts; 0 = off. Lower it if the server runs out of VRAM",
+            ),
+            False, False, 0,
+        )
+
+        self.moe_cache_cpu_share = Gtk.SpinButton.new_with_range(0.0, 1.0, 0.05)
+        self.moe_cache_cpu_share.set_digits(2)
+        left.pack_start(
+            _field_row(
+                "Cache CPU share -moe-cache-cpu-share",
+                self.moe_cache_cpu_share,
+                "share of cache misses computed on the CPU; 0 is usually fastest with pinned experts",
+            ),
+            False, False, 0,
+        )
+
+        self.load_mode = Gtk.ComboBoxText()
+        for item in ("default", "none", "mmap", "mlock", "dio"):
+            self.load_mode.append_text(item)
+        self.load_mode.set_active(0)
+        left.pack_start(
+            _field_row(
+                "Load mode --load-mode",
+                self.load_mode,
+                "none/mlock keep host experts pinned, which the in-graph MoE cache needs",
+            ),
+            False, False, 0,
+        )
+
         self.extra = Gtk.Entry()
         self.extra.set_placeholder_text("extra args, space separated")
         left.pack_start(_field_row("Extra args", self.extra), False, False, 0)
@@ -852,8 +896,9 @@ class ServerView(Gtk.Box):
             w.connect("changed", lambda *_: self._update_preview())
         for w in (self.cpu_moe, self.mmproj, self.mtp):
             w.connect("toggled", self._on_moe_toggled)
-        for w in (self.mtp_n_max,):
+        for w in (self.mtp_n_max, self.moe_cache_mib, self.moe_cache_cpu_share):
             w.connect("changed", lambda *_: self._update_preview())
+        self.load_mode.connect("changed", lambda *_: self._update_preview())
         for w in (self.flash_attn, self.ctk, self.ctv):
             w.connect("changed", lambda *_: self._update_preview())
         left.pack_start(Gtk.Separator(), False, False, 4)
@@ -909,6 +954,9 @@ class ServerView(Gtk.Box):
         _set_combo_value(self.ctv, str(cfg.get("default_ctv") or ""))
         self.mtp.set_active(bool(cfg.get("default_mtp", False)))
         self.mtp_n_max.set_value(int(cfg.get("default_mtp_n_max", 2) or 2))
+        self.moe_cache_mib.set_value(int(cfg.get("default_moe_cache_mib", 0) or 0))
+        self.moe_cache_cpu_share.set_value(float(cfg.get("default_moe_cache_cpu_share", 0.0) or 0.0))
+        _set_combo_value(self.load_mode, str(cfg.get("default_load_mode") or "default") or "default")
         self.host.set_text(str(cfg.get("default_host", "127.0.0.1")))
         self.port.set_value(int(cfg.get("default_port", 9898) or 9898))
         self.alias.set_text(str(cfg.get("alias", "")))
@@ -951,8 +999,37 @@ class ServerView(Gtk.Box):
             self.alias.set_placeholder_text(model.path.stem)
         if info and info.context_length:
             self.ctx.set_tooltip_text(f"model max context = {info.context_length}")
+        self._apply_model_preset(model)
         self._suggest_ncmoe(model, info)
         self._update_preview()
+
+    def _apply_model_preset(self, model: core.ModelRef) -> None:
+        """Apply the model_presets entry (ncmoe, cache, load mode, ctx, MTP, ...) for this model."""
+        preset = core.model_preset(self.win.cfg, model.path)
+        if not preset:
+            if self._preset_keys:
+                # switching away from a preset model: drop the values it set
+                self._reset_preset_fields()
+            return
+        self._preset_keys = set(preset)
+        opts = core.apply_preset(self._collect_opts("web"), preset)
+        self.apply_options(opts)
+
+    def _reset_preset_fields(self) -> None:
+        cfg = self.win.cfg
+        self._preset_keys = set()
+        self.ngl.set_value(int(cfg.get("default_ngl", 99) or 99))
+        self.ncmoe.set_value(int(cfg.get("default_ncmoe", 0) or 0))
+        self.cpu_moe.set_active(bool(cfg.get("default_cpu_moe", False)))
+        self.ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
+        _set_combo_value(self.flash_attn, str(cfg.get("default_flash_attn") or "auto"))
+        _set_combo_value(self.ctk, str(cfg.get("default_ctk") or ""))
+        _set_combo_value(self.ctv, str(cfg.get("default_ctv") or ""))
+        self.mtp.set_active(bool(cfg.get("default_mtp", False)))
+        self.mtp_n_max.set_value(int(cfg.get("default_mtp_n_max", 2) or 2))
+        self.moe_cache_mib.set_value(int(cfg.get("default_moe_cache_mib", 0) or 0))
+        self.moe_cache_cpu_share.set_value(float(cfg.get("default_moe_cache_cpu_share", 0.0) or 0.0))
+        _set_combo_value(self.load_mode, str(cfg.get("default_load_mode") or "default") or "default")
 
     def _suggest_ncmoe(self, model: core.ModelRef, info: core.ModelInfo | None) -> None:
         """Prefill -ncmoe when the MoE model cannot fully fit in free VRAM."""
@@ -1009,6 +1086,9 @@ class ServerView(Gtk.Box):
         self.cpu_moe.set_active(opts.cpu_moe)
         self.mtp.set_active(opts.mtp)
         self.mtp_n_max.set_value(opts.mtp_n_max)
+        self.moe_cache_mib.set_value(opts.moe_cache_mib)
+        self.moe_cache_cpu_share.set_value(opts.moe_cache_cpu_share)
+        _set_combo_value(self.load_mode, opts.load_mode or "default")
         self.ctx.set_value(opts.ctx)
         _set_combo_value(self.flash_attn, opts.flash_attn or "auto")
         _set_combo_value(self.ctk, opts.ctk)
@@ -1042,6 +1122,9 @@ class ServerView(Gtk.Box):
             ctv=_combo_value(self.ctv),
             mtp=self.mtp.get_active() and self.mtp.get_sensitive(),
             mtp_n_max=int(self.mtp_n_max.get_value()),
+            moe_cache_mib=int(self.moe_cache_mib.get_value()),
+            moe_cache_cpu_share=round(float(self.moe_cache_cpu_share.get_value()), 2),
+            load_mode="" if _combo_value(self.load_mode) in ("", "default") else _combo_value(self.load_mode),
             alias=self.alias.get_text().strip(),
             api_key=self.api_key.get_text().strip(),
             use_mmproj=self.mmproj.get_active(),
@@ -1319,6 +1402,29 @@ class SettingsView(Gtk.Box):
         self.default_mtp_n_max.set_value(int(cfg.get("default_mtp_n_max", 2) or 2))
         grid.pack_start(_field_row("default_mtp_n_max", self.default_mtp_n_max), False, False, 0)
 
+        self.default_moe_cache_mib = Gtk.SpinButton.new_with_range(0, 200_000, 256)
+        self.default_moe_cache_mib.set_value(int(cfg.get("default_moe_cache_mib", 0) or 0))
+        grid.pack_start(_field_row("default_moe_cache_mib", self.default_moe_cache_mib), False, False, 0)
+
+        self.default_moe_cache_cpu_share = Gtk.SpinButton.new_with_range(0.0, 1.0, 0.05)
+        self.default_moe_cache_cpu_share.set_digits(2)
+        self.default_moe_cache_cpu_share.set_value(float(cfg.get("default_moe_cache_cpu_share", 0.0) or 0.0))
+        grid.pack_start(_field_row("default_moe_cache_cpu_share", self.default_moe_cache_cpu_share), False, False, 0)
+
+        self.default_load_mode = Gtk.ComboBoxText()
+        for item in ("", "none", "mmap", "mlock", "dio"):
+            self.default_load_mode.append_text(item)
+        _set_combo_value(self.default_load_mode, str(cfg.get("default_load_mode") or ""))
+        grid.pack_start(_field_row("default_load_mode", self.default_load_mode), False, False, 0)
+
+        presets = cfg.get("model_presets") or {}
+        self.presets_label = Gtk.Label(xalign=0.0)
+        self.presets_label.set_line_wrap(True)
+        self.presets_label.get_style_context().add_class("dim-label")
+        names = ", ".join(sorted(presets)) if isinstance(presets, dict) else ""
+        self.presets_label.set_text(f"model_presets: {names or '(none)'}")
+        grid.pack_start(self.presets_label, False, False, 0)
+
         self.open_browser = Gtk.CheckButton(label="Open browser when server is ready")
         self.open_browser.set_active(bool(cfg.get("open_browser", True)))
         grid.pack_start(self.open_browser, False, False, 0)
@@ -1399,6 +1505,9 @@ class SettingsView(Gtk.Box):
             "default_ctv": _combo_value(self.default_ctv),
             "default_mtp": self.default_mtp.get_active(),
             "default_mtp_n_max": int(self.default_mtp_n_max.get_value()),
+            "default_moe_cache_mib": int(self.default_moe_cache_mib.get_value()),
+            "default_moe_cache_cpu_share": round(float(self.default_moe_cache_cpu_share.get_value()), 2),
+            "default_load_mode": _combo_value(self.default_load_mode),
             "default_ctx": int(self.default_ctx.get_value()),
             "open_browser": self.open_browser.get_active(),
             "skip_mmproj": self.skip_mmproj.get_active(),
@@ -1435,6 +1544,12 @@ class SettingsView(Gtk.Box):
         _set_combo_value(self.default_ctv, str(cfg.get("default_ctv") or ""))
         self.default_mtp.set_active(bool(cfg.get("default_mtp", False)))
         self.default_mtp_n_max.set_value(int(cfg.get("default_mtp_n_max", 2) or 2))
+        self.default_moe_cache_mib.set_value(int(cfg.get("default_moe_cache_mib", 0) or 0))
+        self.default_moe_cache_cpu_share.set_value(float(cfg.get("default_moe_cache_cpu_share", 0.0) or 0.0))
+        _set_combo_value(self.default_load_mode, str(cfg.get("default_load_mode") or ""))
+        presets = cfg.get("model_presets") or {}
+        names = ", ".join(sorted(presets)) if isinstance(presets, dict) else ""
+        self.presets_label.set_text(f"model_presets: {names or '(none)'}")
         self.default_ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
         self.open_browser.set_active(bool(cfg.get("open_browser", True)))
         self.skip_mmproj.set_active(bool(cfg.get("skip_mmproj", False)))

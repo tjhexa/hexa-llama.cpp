@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .config import load_config, load_history, save_history
+from .config import load_config, load_history, model_preset, save_history
 from .launcher import LaunchOptions, build_command, command_to_shell, record_launch, run_launch
 from .models import discover_models, find_by_path
 from .system_info import collect_system_info, suggest_ncmoe
@@ -115,6 +115,29 @@ def main(argv: list[str] | None = None) -> int:
         default=-1,
         help="Draft tokens per step for MTP (--spec-draft-n-max, default 2)",
     )
+    parser.add_argument(
+        "--moe-cache-mib",
+        type=int,
+        default=-1,
+        help="GPU cache in MiB for MoE experts kept in the CPU (--moe-cache-mib)",
+    )
+    parser.add_argument(
+        "--moe-cache-cpu-share",
+        type=float,
+        default=-1.0,
+        help="Share of cache misses computed on the CPU (--moe-cache-cpu-share)",
+    )
+    parser.add_argument(
+        "--load-mode",
+        default=None,
+        choices=("auto", "none", "mmap", "mlock", "dio"),
+        help="Model loading mode (--load-mode)",
+    )
+    parser.add_argument(
+        "--no-preset",
+        action="store_true",
+        help="Ignore the model_presets entry for this model",
+    )
     parser.add_argument("--alias", default="", help="API model alias (-a)")
     parser.add_argument("--api-key", default="", help="Optional API key")
     parser.add_argument(
@@ -200,6 +223,11 @@ def main(argv: list[str] | None = None) -> int:
         ctx_for_hint=cfg.get("default_ctx") or entry.info.context_length,
     )
 
+    preset = {} if args.no_preset else model_preset(cfg, entry.path)
+    if preset:
+        print(f"\nPreset: {preset.pop('_name', '') or 'model_presets entry'}"
+              f" ({', '.join(sorted(k for k in preset))})")
+
     # Mode
     mode = args.mode
     if not mode:
@@ -215,22 +243,40 @@ def main(argv: list[str] | None = None) -> int:
         )
         mode = "web" if choice in ("1", "web") else "cli"
 
+    def pick(cli_value, preset_key, cfg_key, fallback, cast):
+        """CLI beats preset beats config default."""
+        if cli_value is not None:
+            return cast(cli_value)
+        if preset_key in preset:
+            return cast(preset[preset_key])
+        value = cfg.get(cfg_key)
+        return cast(value) if value not in (None, "") else fallback
+
     host = args.host or str(cfg.get("default_host") or "127.0.0.1")
     port = args.port if args.port >= 0 else int(cfg.get("default_port") or 9898)
-    ngl = args.ngl if args.ngl >= 0 else int(cfg.get("default_ngl") or 99)
-    ncmoe = (
-        args.ncmoe if args.ncmoe >= 0 else int(cfg.get("default_ncmoe") or 0)
+    ngl = pick(args.ngl if args.ngl >= 0 else None, "ngl", "default_ngl", 99, int)
+    ncmoe = pick(args.ncmoe if args.ncmoe >= 0 else None, "ncmoe", "default_ncmoe", 0, int)
+    cpu_moe = bool(args.cpu_moe or preset.get("cpu_moe", cfg.get("default_cpu_moe", False)))
+    flash_attn = pick(args.fa or None, "flash_attn", "default_flash_attn", "auto", str)
+    ctk = pick(args.ctk, "ctk", "default_ctk", "", str)
+    ctx = pick(args.ctx if args.ctx >= 0 else None, "ctx", "default_ctx", 0, int)
+    ctv = pick(args.ctv, "ctv", "default_ctv", "", str)
+    mtp = bool(args.mtp or preset.get("mtp", cfg.get("default_mtp", False)))
+    mtp_n_max = pick(
+        args.mtp_n_max if args.mtp_n_max > 0 else None,
+        "mtp_n_max", "default_mtp_n_max", 2, int,
     )
-    cpu_moe = args.cpu_moe or bool(cfg.get("default_cpu_moe", False))
-    flash_attn = args.fa or str(cfg.get("default_flash_attn") or "auto")
-    ctk = args.ctk if args.ctk is not None else str(cfg.get("default_ctk") or "")
-    ctx = args.ctx if args.ctx >= 0 else int(cfg.get("default_ctx") or 0)
-    ctv = args.ctv if args.ctv is not None else str(cfg.get("default_ctv") or "")
-    mtp = args.mtp or bool(cfg.get("default_mtp", False))
-    mtp_n_max = (
-        args.mtp_n_max
-        if args.mtp_n_max > 0
-        else int(cfg.get("default_mtp_n_max") or 2)
+    moe_cache_mib = pick(
+        args.moe_cache_mib if args.moe_cache_mib >= 0 else None,
+        "moe_cache_mib", "default_moe_cache_mib", 0, int,
+    )
+    moe_cache_cpu_share = pick(
+        args.moe_cache_cpu_share if args.moe_cache_cpu_share >= 0 else None,
+        "moe_cache_cpu_share", "default_moe_cache_cpu_share", 0.0, float,
+    )
+    load_mode = pick(
+        None if args.load_mode in (None, "auto") else args.load_mode,
+        "load_mode", "default_load_mode", "", str,
     )
     alias = args.alias or str(cfg.get("alias") or "")
     api_key = args.api_key or str(cfg.get("api_key") or "")
@@ -262,6 +308,12 @@ def main(argv: list[str] | None = None) -> int:
                 minimum=0,
                 maximum=entry.info.block_count,
             )
+            if ncmoe > 0 or cpu_moe:
+                moe_cache_mib = prompt_int(
+                    "MoE expert cache in VRAM MiB -moe-cache-mib (0=off)",
+                    moe_cache_mib,
+                    minimum=0,
+                )
         max_ctx = entry.info.context_length
         ctx = prompt_int(
             "Context -c (0=auto/model default"
@@ -342,6 +394,9 @@ def main(argv: list[str] | None = None) -> int:
         ctv=ctv,
         mtp=mtp,
         mtp_n_max=mtp_n_max,
+        moe_cache_mib=moe_cache_mib,
+        moe_cache_cpu_share=moe_cache_cpu_share,
+        load_mode=load_mode,
         alias=alias,
         api_key=api_key,
         open_browser=open_browser,
@@ -366,6 +421,11 @@ def main(argv: list[str] | None = None) -> int:
     print(attn)
     if opts.mtp:
         print(f"  draft  : draft-mtp (n_max={opts.mtp_n_max})")
+    if opts.moe_cache_mib > 0:
+        share = opts.moe_cache_cpu_share
+        print(f"  cache  : {opts.moe_cache_mib} MiB MoE expert cache (cpu share {share:.2f})")
+    if opts.load_mode:
+        print(f"  load   : --load-mode {opts.load_mode}")
     if opts.mode == "web":
         print(f"  listen : {opts.host}:{opts.port}")
         print(f"  alias  : {opts.alias or opts.model.path.stem}")

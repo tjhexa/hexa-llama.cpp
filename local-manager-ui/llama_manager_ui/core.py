@@ -101,6 +101,54 @@ def save_config(cfg: dict[str, Any], path: Path | None = None) -> Path:
     return cfg_path
 
 
+def model_preset(cfg: dict[str, Any], model_path: Path | str) -> dict[str, Any]:
+    """Preset for a model file: exact file name first, then case-insensitive substring keys."""
+    presets = cfg.get("model_presets") or {}
+    if not isinstance(presets, dict) or not presets:
+        return {}
+    name = Path(model_path).name
+    if name in presets:
+        return dict(presets[name] or {})
+    for key, value in presets.items():
+        if key and key.lower() in name.lower():
+            return dict(value or {})
+    return {}
+
+
+_PRESET_FIELDS = {
+    "ngl": int, "ncmoe": int, "cpu_moe": bool, "ctx": int,
+    "flash_attn": str, "ctk": str, "ctv": str,
+    "mtp": bool, "mtp_n_max": int,
+    "moe_cache_mib": int, "moe_cache_cpu_share": float, "load_mode": str,
+}
+
+
+def apply_preset(opts: LaunchOptions, preset: dict[str, Any]) -> LaunchOptions:
+    """Copy the known preset keys onto opts; unknown keys are ignored."""
+    for key, cast in _PRESET_FIELDS.items():
+        if key in preset and preset[key] is not None:
+            setattr(opts, key, cast(preset[key]))
+    return opts
+
+
+def reset_preset_fields(opts: LaunchOptions, cfg: dict[str, Any]) -> LaunchOptions:
+    """Undo a model preset: preset-capable fields back to the configured defaults."""
+    return apply_preset(opts, {
+        "ngl": cfg.get("default_ngl") or 99,
+        "ncmoe": cfg.get("default_ncmoe") or 0,
+        "cpu_moe": cfg.get("default_cpu_moe") or False,
+        "ctx": cfg.get("default_ctx") or 0,
+        "flash_attn": cfg.get("default_flash_attn") or "auto",
+        "ctk": cfg.get("default_ctk") or "",
+        "ctv": cfg.get("default_ctv") or "",
+        "mtp": cfg.get("default_mtp") or False,
+        "mtp_n_max": cfg.get("default_mtp_n_max") or 2,
+        "moe_cache_mib": cfg.get("default_moe_cache_mib") or 0,
+        "moe_cache_cpu_share": cfg.get("default_moe_cache_cpu_share") or 0.0,
+        "load_mode": cfg.get("default_load_mode") or "",
+    })
+
+
 def load_history() -> dict[str, Any]:
     for path in (HISTORY_PATH, DEFAULT_REPO_HISTORY):
         if path.exists():
@@ -427,8 +475,9 @@ class LaunchOptions:
     ctv: str = ""  # KV cache type V
     mtp: bool = False  # built-in MTP head as draft (same model)
     mtp_n_max: int = 2
-    mtp: bool = False  # built-in MTP head as draft (same model)
-    mtp_n_max: int = 2
+    moe_cache_mib: int = 0  # --moe-cache-mib: GPU cache for CPU-resident MoE experts
+    moe_cache_cpu_share: float = 0.0
+    load_mode: str = ""  # --load-mode: none, mmap, mlock, dio; empty = default
     alias: str = ""
     api_key: str = ""
     use_mmproj: bool = True
@@ -462,6 +511,7 @@ def build_command(opts: LaunchOptions) -> list[str]:
         if opts.ctx and opts.ctx > 0:
             cmd += ["-c", str(opts.ctx)]
         cmd += _moe_args(opts)
+        cmd += _cache_args(opts)
         cmd += _attn_args(opts)
         cmd += _spec_args(opts)
         cmd += ["-a", opts.alias.strip() or opts.model.path.stem]
@@ -476,6 +526,7 @@ def build_command(opts: LaunchOptions) -> list[str]:
     if opts.ctx and opts.ctx > 0:
         cmd += ["-c", str(opts.ctx)]
     cmd += _moe_args(opts)
+    cmd += _cache_args(opts)
     cmd += _attn_args(opts)
     cmd += _spec_args(opts)
     if want_mmproj:
@@ -511,6 +562,17 @@ def _attn_args(opts: LaunchOptions) -> list[str]:
 def _model_has_mtp(model: ModelRef) -> bool:
     info = getattr(model, "_info", None)
     return bool(getattr(info, "nextn_layers", None))
+
+
+def _cache_args(opts: LaunchOptions) -> list[str]:
+    args: list[str] = []
+    if opts.moe_cache_mib > 0:
+        args += ["--moe-cache-mib", str(opts.moe_cache_mib)]
+        if opts.moe_cache_cpu_share > 0:
+            args += ["--moe-cache-cpu-share", f"{opts.moe_cache_cpu_share:.2f}"]
+    if opts.load_mode:
+        args += ["--load-mode", opts.load_mode]
+    return args
 
 
 def _spec_args(opts: LaunchOptions) -> list[str]:

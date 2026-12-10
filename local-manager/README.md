@@ -33,7 +33,7 @@ python3 -m llama_manager
 4. Details view (`d` / `d2`) with RoPE/YaRN, MoE, layers, rough VRAM fit hint
 5. Split GGUF support: `model-00001-of-00002.gguf` groups are listed once, with the summed size used for the fit hint
 6. Choose **web** or **cli**
-7. Tune `-ngl`, `-ncmoe` / `--cpu-moe`, `-c`, `-fa`, `-ctk` / `-ctv`, MTP draft, host/port, API alias, API key, mmproj attach
+7. Tune `-ngl`, `-ncmoe` / `--cpu-moe`, `--moe-cache-mib` / `--moe-cache-cpu-share`, `--load-mode`, `-c`, `-fa`, `-ctk` / `-ctv`, MTP draft, host/port, API alias, API key, mmproj attach
 8. Remembers last model/mode in `history.json`
 
 ## Examples
@@ -91,6 +91,41 @@ with Qwen4-35B-A3B IQ4_XS, 128 tokens, 32k context:
 
 `draft-mtp` uses the model's own MTP head as the draft model, so output is
 unchanged (speculative decoding is verified) and no second file is needed.
+
+### MoE expert cache (`--moe-cache-mib`)
+
+With `-ncmoe`, keep a VRAM cache for the experts that live in RAM:
+
+| Flags | prefill | decode |
+| --- | ---: | ---: |
+| `-ncmoe 13` | 715 t/s | 73.9 t/s |
+| `-ncmoe 26 --moe-cache-mib 5000 --load-mode none` | 616 t/s | 97.5 t/s |
+
+`--load-mode none` (or `mlock`) keeps the host experts pinned, which the
+in-graph cache needs; with mmap the same command drops to 78.5 t/s. Keep
+`--moe-cache-cpu-share` at 0 (0.5 measured 80.4 t/s). Size the cache from the
+free VRAM after the static layers: ask `scripts/moe-cache-tune.py` or start
+from the values above and lower it if the server runs out of VRAM.
+
+### Model presets
+
+`model_presets` in `config.json` maps a GGUF file name (or a case-insensitive
+substring of it) to launch options that are applied when that model is
+selected. CLI flags still win over the preset:
+
+```json
+"model_presets": {
+  "Qwen4-35B-A3B": {
+    "ncmoe": 26, "moe_cache_mib": 4200, "moe_cache_cpu_share": 0.0,
+    "load_mode": "none", "ctx": 32768,
+    "mtp": true, "mtp_n_max": 2, "flash_attn": "on"
+  }
+}
+```
+
+Supported keys: `ngl`, `ncmoe`, `cpu_moe`, `ctx`, `flash_attn`, `ctk`, `ctv`,
+`mtp`, `mtp_n_max`, `moe_cache_mib`, `moe_cache_cpu_share`, `load_mode`.
+`--no-preset` ignores the entry for one run.
 Longer contexts need fewer GPU layers: 128k fits at about `-ncmoe 20`, 256k at
 about `-ncmoe 28` with `-ub 256`.
 
@@ -108,6 +143,9 @@ Edit `config.json` (created from `config.example.json`):
 | `default_cpu_moe` | Keep all MoE experts in RAM (`--cpu-moe`) |
 | `default_flash_attn` | `-fa` value: `auto`, `on` or `off` |
 | `default_mtp` / `default_mtp_n_max` | Use the built-in MTP head as draft (`--spec-type draft-mtp`) and its draft token budget |
+| `default_moe_cache_mib` / `default_moe_cache_cpu_share` | Default MoE expert cache (`--moe-cache-mib`) and its CPU share |
+| `default_load_mode` | Default `--load-mode` (`none`, `mmap`, `mlock`, `dio`); empty = llama.cpp default |
+| `model_presets` | Per-model launch options applied on selection (see above) |
 | `default_ctk` / `default_ctv` | KV cache types (`-ctk` / `-ctv`), e.g. `q8_0`; empty = llama.cpp default |
 | `default_ctx` | `0` = let llama.cpp decide / model default |
 | `open_browser` | Auto `xdg-open` when server is up |

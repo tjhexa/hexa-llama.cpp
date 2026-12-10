@@ -27,6 +27,10 @@ DEFAULTS: dict[str, Any] = {
     "default_ctv": "",
     "default_mtp": False,
     "default_mtp_n_max": 2,
+    "default_moe_cache_mib": 0,
+    "default_moe_cache_cpu_share": 0.0,
+    "default_load_mode": "",
+    "model_presets": {},
     "default_ctx": 0,
     "open_browser": True,
     "api_key": "",
@@ -59,6 +63,20 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
     loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
     data.update(loaded)
     return data
+
+
+def model_preset(cfg: dict[str, Any], model_path: Path | str) -> dict[str, Any]:
+    """Preset for a model file: exact file name first, then case-insensitive substring keys."""
+    presets = cfg.get("model_presets") or {}
+    if not isinstance(presets, dict) or not presets:
+        return {}
+    name = Path(model_path).name
+    if name in presets:
+        return dict(presets[name] or {})
+    for key, value in presets.items():
+        if key and key.lower() in name.lower():
+            return dict(value or {})
+    return {}
 
 
 def history_path(cfg: dict[str, Any]) -> Path:

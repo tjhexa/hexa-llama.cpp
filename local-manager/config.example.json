@@ -20,5 +20,9 @@
   "extra_server_args": [],
   "extra_cli_args": [],
   "skip_mmproj": false,
-  "history_file": "history.json"
+  "history_file": "history.json",
+  "default_moe_cache_mib": 0,
+  "default_moe_cache_cpu_share": 0.0,
+  "default_load_mode": "",
+  "model_presets": {}
 }

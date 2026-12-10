@@ -16,5 +16,20 @@
   "history_file": "history.json",
   "default_ncmoe": 0,
   "default_mtp": true,
-  "default_mtp_n_max": 2
+  "default_mtp_n_max": 2,
+  "default_moe_cache_mib": 0,
+  "default_moe_cache_cpu_share": 0.0,
+  "default_load_mode": "",
+  "model_presets": {
+    "Qwen4-35B-A3B": {
+      "ncmoe": 26,
+      "moe_cache_mib": 4200,
+      "moe_cache_cpu_share": 0.0,
+      "load_mode": "none",
+      "ctx": 32768,
+      "mtp": true,
+      "mtp_n_max": 2,
+      "flash_attn": "on"
+    }
+  }
 }
