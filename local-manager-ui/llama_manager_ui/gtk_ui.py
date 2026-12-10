@@ -704,6 +704,8 @@ class ModelsView(Gtk.Box):
             flash_attn=str(self.win.cfg.get("default_flash_attn") or "auto"),
             ctk=str(self.win.cfg.get("default_ctk") or ""),
             ctv=str(self.win.cfg.get("default_ctv") or ""),
+            mtp=bool(self.win.cfg.get("default_mtp", False)),
+            mtp_n_max=int(self.win.cfg.get("default_mtp_n_max", 2) or 2),
             alias=str(self.win.cfg.get("alias", "")),
             api_key=str(self.win.cfg.get("api_key", "")),
             use_mmproj=not bool(self.win.cfg.get("skip_mmproj", False)),
@@ -825,6 +827,18 @@ class ServerView(Gtk.Box):
         self.mmproj = Gtk.CheckButton(label="Attach sibling mmproj")
         left.pack_start(self.mmproj, False, False, 0)
 
+        self.mtp = Gtk.CheckButton(label="MTP draft --spec-type draft-mtp")
+        self.mtp.set_tooltip_text(
+            "Use the model's built-in MTP head as draft model (faster, same output)"
+        )
+        left.pack_start(self.mtp, False, False, 0)
+
+        self.mtp_n_max = Gtk.SpinButton.new_with_range(1, 8, 1)
+        left.pack_start(
+            _field_row("MTP draft tokens -spec-draft-n-max", self.mtp_n_max, "2 works well"),
+            False, False, 0,
+        )
+
         self.extra = Gtk.Entry()
         self.extra.set_placeholder_text("extra args, space separated")
         left.pack_start(_field_row("Extra args", self.extra), False, False, 0)
@@ -836,8 +850,10 @@ class ServerView(Gtk.Box):
         self.cmd_preview.get_style_context().add_class("lm-mono")
         for w in (self.ngl, self.ncmoe, self.ctx, self.host, self.port, self.alias, self.extra):
             w.connect("changed", lambda *_: self._update_preview())
-        for w in (self.cpu_moe, self.mmproj):
+        for w in (self.cpu_moe, self.mmproj, self.mtp):
             w.connect("toggled", self._on_moe_toggled)
+        for w in (self.mtp_n_max,):
+            w.connect("changed", lambda *_: self._update_preview())
         for w in (self.flash_attn, self.ctk, self.ctv):
             w.connect("changed", lambda *_: self._update_preview())
         left.pack_start(Gtk.Separator(), False, False, 4)
@@ -891,6 +907,8 @@ class ServerView(Gtk.Box):
         _set_combo_value(self.flash_attn, str(cfg.get("default_flash_attn") or "auto"))
         _set_combo_value(self.ctk, str(cfg.get("default_ctk") or ""))
         _set_combo_value(self.ctv, str(cfg.get("default_ctv") or ""))
+        self.mtp.set_active(bool(cfg.get("default_mtp", False)))
+        self.mtp_n_max.set_value(int(cfg.get("default_mtp_n_max", 2) or 2))
         self.host.set_text(str(cfg.get("default_host", "127.0.0.1")))
         self.port.set_value(int(cfg.get("default_port", 9898) or 9898))
         self.alias.set_text(str(cfg.get("alias", "")))
@@ -917,7 +935,7 @@ class ServerView(Gtk.Box):
                 return
 
     def _on_moe_toggled(self, btn: Gtk.ToggleButton) -> None:
-        if btn is self.mmproj:
+        if btn is self.mmproj or btn is self.mtp:
             model = self._current_model()
             info = getattr(model, "_info", None) if model else None
             if model is not None:
@@ -944,6 +962,7 @@ class ServerView(Gtk.Box):
             # Header read is cheap; the lazy scan may not have reached this model yet
             info = core.read_gguf_info(model.path)
             model._info = info  # type: ignore[attr-defined]
+        self.mtp.set_sensitive(bool(info.nextn_layers))
         if not info.expert_count:
             return
         free = core.vram_free_mib()
@@ -953,7 +972,7 @@ class ServerView(Gtk.Box):
             model.total_size_bytes or info.size_bytes,
             info.block_count,
             free,
-            extra_mib=self._mmproj_mib(),
+            extra_mib=self._extra_vram_mib(),
         )
         if n <= 0:
             return
@@ -961,15 +980,18 @@ class ServerView(Gtk.Box):
         if int(self.ncmoe.get_value()) == 0:
             self.ncmoe.set_value(n)
 
-    def _mmproj_mib(self) -> float:
-        """VRAM the attached mmproj projector needs."""
+    def _extra_vram_mib(self) -> float:
+        """VRAM the attached mmproj and the MTP draft context need."""
+        extra = 0.0
         model = self._current_model()
-        if model is None or not model.mmproj or not self.mmproj.get_active():
-            return 0.0
-        try:
-            return model.mmproj.stat().st_size / (1024.0 * 1024.0)
-        except OSError:
-            return 0.0
+        if model is not None and model.mmproj and self.mmproj.get_active():
+            try:
+                extra += model.mmproj.stat().st_size / (1024.0 * 1024.0)
+            except OSError:
+                pass
+        if self.mtp.get_active() and self.mtp.get_sensitive():
+            extra += 300.0
+        return extra
 
     def _current_model(self) -> core.ModelRef | None:
         active = self.model_combo.get_active()
@@ -985,6 +1007,8 @@ class ServerView(Gtk.Box):
         self.ngl.set_value(opts.ngl)
         self.ncmoe.set_value(opts.ncmoe)
         self.cpu_moe.set_active(opts.cpu_moe)
+        self.mtp.set_active(opts.mtp)
+        self.mtp_n_max.set_value(opts.mtp_n_max)
         self.ctx.set_value(opts.ctx)
         _set_combo_value(self.flash_attn, opts.flash_attn or "auto")
         _set_combo_value(self.ctk, opts.ctk)
@@ -1016,6 +1040,8 @@ class ServerView(Gtk.Box):
             flash_attn=_combo_value(self.flash_attn) or "auto",
             ctk=_combo_value(self.ctk),
             ctv=_combo_value(self.ctv),
+            mtp=self.mtp.get_active() and self.mtp.get_sensitive(),
+            mtp_n_max=int(self.mtp_n_max.get_value()),
             alias=self.alias.get_text().strip(),
             api_key=self.api_key.get_text().strip(),
             use_mmproj=self.mmproj.get_active(),
@@ -1285,6 +1311,14 @@ class SettingsView(Gtk.Box):
         grid.pack_start(_field_row("default_ctk", self.default_ctk), False, False, 0)
         grid.pack_start(_field_row("default_ctv", self.default_ctv), False, False, 0)
 
+        self.default_mtp = Gtk.CheckButton(label="default_mtp")
+        self.default_mtp.set_active(bool(cfg.get("default_mtp", False)))
+        grid.pack_start(self.default_mtp, False, False, 0)
+
+        self.default_mtp_n_max = Gtk.SpinButton.new_with_range(1, 8, 1)
+        self.default_mtp_n_max.set_value(int(cfg.get("default_mtp_n_max", 2) or 2))
+        grid.pack_start(_field_row("default_mtp_n_max", self.default_mtp_n_max), False, False, 0)
+
         self.open_browser = Gtk.CheckButton(label="Open browser when server is ready")
         self.open_browser.set_active(bool(cfg.get("open_browser", True)))
         grid.pack_start(self.open_browser, False, False, 0)
@@ -1363,6 +1397,8 @@ class SettingsView(Gtk.Box):
             "default_flash_attn": _combo_value(self.default_flash_attn) or "auto",
             "default_ctk": _combo_value(self.default_ctk),
             "default_ctv": _combo_value(self.default_ctv),
+            "default_mtp": self.default_mtp.get_active(),
+            "default_mtp_n_max": int(self.default_mtp_n_max.get_value()),
             "default_ctx": int(self.default_ctx.get_value()),
             "open_browser": self.open_browser.get_active(),
             "skip_mmproj": self.skip_mmproj.get_active(),
@@ -1397,6 +1433,8 @@ class SettingsView(Gtk.Box):
         _set_combo_value(self.default_flash_attn, str(cfg.get("default_flash_attn") or "auto"))
         _set_combo_value(self.default_ctk, str(cfg.get("default_ctk") or ""))
         _set_combo_value(self.default_ctv, str(cfg.get("default_ctv") or ""))
+        self.default_mtp.set_active(bool(cfg.get("default_mtp", False)))
+        self.default_mtp_n_max.set_value(int(cfg.get("default_mtp_n_max", 2) or 2))
         self.default_ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
         self.open_browser.set_active(bool(cfg.get("open_browser", True)))
         self.skip_mmproj.set_active(bool(cfg.get("skip_mmproj", False)))

@@ -104,6 +104,17 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="KV cache type for V (-ctv), e.g. f16, q8_0, q4_0",
     )
+    parser.add_argument(
+        "--mtp",
+        action="store_true",
+        help="Use the model's built-in MTP head as draft (--spec-type draft-mtp)",
+    )
+    parser.add_argument(
+        "--mtp-n-max",
+        type=int,
+        default=-1,
+        help="Draft tokens per step for MTP (--spec-draft-n-max, default 2)",
+    )
     parser.add_argument("--alias", default="", help="API model alias (-a)")
     parser.add_argument("--api-key", default="", help="Optional API key")
     parser.add_argument(
@@ -215,6 +226,12 @@ def main(argv: list[str] | None = None) -> int:
     ctk = args.ctk if args.ctk is not None else str(cfg.get("default_ctk") or "")
     ctx = args.ctx if args.ctx >= 0 else int(cfg.get("default_ctx") or 0)
     ctv = args.ctv if args.ctv is not None else str(cfg.get("default_ctv") or "")
+    mtp = args.mtp or bool(cfg.get("default_mtp", False))
+    mtp_n_max = (
+        args.mtp_n_max
+        if args.mtp_n_max > 0
+        else int(cfg.get("default_mtp_n_max") or 2)
+    )
     alias = args.alias or str(cfg.get("alias") or "")
     api_key = args.api_key or str(cfg.get("api_key") or "")
     open_browser = bool(cfg.get("open_browser", True)) and not args.no_browser
@@ -227,10 +244,17 @@ def main(argv: list[str] | None = None) -> int:
         print("Runtime options (press Enter to keep defaults):")
         ngl = prompt_int("GPU layers -ngl (0=CPU)", ngl, minimum=0)
         if entry.info.expert_count:
+            mmproj_mib = 0.0
+            if entry.mmproj and use_mmproj:
+                try:
+                    mmproj_mib = entry.mmproj.stat().st_size / (1024.0 * 1024.0)
+                except OSError:
+                    mmproj_mib = 0.0
             suggested = suggest_ncmoe(
                 entry.total_size_bytes or entry.info.size_bytes,
                 entry.info.block_count,
                 sysinfo.vram_free_mib,
+                extra_mib=mmproj_mib,
             )
             ncmoe = prompt_int(
                 "MoE layers on CPU -ncmoe (0=experts on GPU)",
@@ -263,6 +287,18 @@ def main(argv: list[str] | None = None) -> int:
                 print("  NOTE: most quantized KV cache types need -fa on")
             elif flash_attn == "auto":
                 flash_attn = "on"
+        if entry.info.nextn_layers:
+            mtp = prompt_yn(
+                "MTP draft - draft-mtp (faster, same output, needs ~0.3 GiB VRAM)",
+                mtp,
+            )
+            if mtp:
+                mtp_n_max = prompt_int(
+                    "MTP draft tokens -spec-draft-n-max",
+                    mtp_n_max,
+                    minimum=1,
+                    maximum=8,
+                )
         if mode == "web":
             host = prompt_str("Host", host)
             port = prompt_int("Port", port, minimum=1, maximum=65535)
@@ -304,6 +340,8 @@ def main(argv: list[str] | None = None) -> int:
         flash_attn=flash_attn,
         ctk=ctk,
         ctv=ctv,
+        mtp=mtp,
+        mtp_n_max=mtp_n_max,
         alias=alias,
         api_key=api_key,
         open_browser=open_browser,
@@ -326,6 +364,8 @@ def main(argv: list[str] | None = None) -> int:
     if opts.ctk or opts.ctv:
         attn += f"  -ctk {opts.ctk or 'default'}  -ctv {opts.ctv or 'default'}"
     print(attn)
+    if opts.mtp:
+        print(f"  draft  : draft-mtp (n_max={opts.mtp_n_max})")
     if opts.mode == "web":
         print(f"  listen : {opts.host}:{opts.port}")
         print(f"  alias  : {opts.alias or opts.model.path.stem}")

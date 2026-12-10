@@ -33,7 +33,7 @@ python3 -m llama_manager
 4. Details view (`d` / `d2`) with RoPE/YaRN, MoE, layers, rough VRAM fit hint
 5. Split GGUF support: `model-00001-of-00002.gguf` groups are listed once, with the summed size used for the fit hint
 6. Choose **web** or **cli**
-7. Tune `-ngl`, `-ncmoe` / `--cpu-moe`, `-c`, `-fa`, `-ctk` / `-ctv`, host/port, API alias, API key, mmproj attach
+7. Tune `-ngl`, `-ncmoe` / `--cpu-moe`, `-c`, `-fa`, `-ctk` / `-ctv`, MTP draft, host/port, API alias, API key, mmproj attach
 8. Remembers last model/mode in `history.json`
 
 ## Examples
@@ -69,7 +69,30 @@ python3 -m llama_manager
 # Quantized KV cache (needs flash attention)
 ./run --model gpt-oss-20b-MXFP4.gguf --mode web \
   --fa on --ctk q8_0 --ctv q8_0 --ctx 32768 -y
+
+# MTP speculative decoding (model with a built-in nextn head)
+./run --model Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --mode web \
+  --ngl 99 --ncmoe 16 --ctx 32768 --mtp -y
 ```
+
+## Speed tuning (MoE models on a small GPU)
+
+`-ncmoe` is the main speed knob: every layer kept on the CPU costs generation
+speed, so use the lowest value that still loads. Measured on RTX 5060 Ti 16 GB
+with Qwen4-35B-A3B IQ4_XS, 128 tokens, 32k context:
+
+| Flags | VRAM | t/s |
+| --- | ---: | ---: |
+| `-ncmoe 24` | 9.9 GiB | 49 |
+| `-ncmoe 16` | 13.1 GiB | 57 |
+| `-ncmoe 13` | 14.8 GiB | 60 |
+| `-ncmoe 16 --spec-type draft-mtp --spec-draft-n-max 2` | 14.0 GiB | 70 |
+| `-ncmoe 13 --spec-type draft-mtp --spec-draft-n-max 2` | 15.2 GiB | 75 |
+
+`draft-mtp` uses the model's own MTP head as the draft model, so output is
+unchanged (speculative decoding is verified) and no second file is needed.
+Longer contexts need fewer GPU layers: 128k fits at about `-ncmoe 20`, 256k at
+about `-ncmoe 28` with `-ub 256`.
 
 ## Config
 
@@ -84,6 +107,7 @@ Edit `config.json` (created from `config.example.json`):
 | `default_ncmoe` | Default MoE layers kept in RAM (`-ncmoe`); `0` = experts on GPU |
 | `default_cpu_moe` | Keep all MoE experts in RAM (`--cpu-moe`) |
 | `default_flash_attn` | `-fa` value: `auto`, `on` or `off` |
+| `default_mtp` / `default_mtp_n_max` | Use the built-in MTP head as draft (`--spec-type draft-mtp`) and its draft token budget |
 | `default_ctk` / `default_ctv` | KV cache types (`-ctk` / `-ctv`), e.g. `q8_0`; empty = llama.cpp default |
 | `default_ctx` | `0` = let llama.cpp decide / model default |
 | `open_browser` | Auto `xdg-open` when server is up |

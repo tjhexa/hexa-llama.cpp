@@ -43,6 +43,7 @@ class GgufInfo:
     rope_scaling_factor: float | None = None
     expert_count: int | None = None
     expert_used_count: int | None = None
+    nextn_layers: int | None = None
     sliding_window: int | None = None
     is_mmproj: bool = False
     kv: dict[str, Any] = field(default_factory=dict)
@@ -138,6 +139,7 @@ def read_gguf_info(path: Path) -> GgufInfo:
         )
         info.expert_count = _as_int(kv.get(f"{prefix}.expert_count"))
         info.expert_used_count = _as_int(kv.get(f"{prefix}.expert_used_count"))
+        info.nextn_layers = _as_int(kv.get(f"{prefix}.nextn_predict_layers"))
         info.sliding_window = _as_int(
             kv.get(f"{prefix}.attention.sliding_window")
         )

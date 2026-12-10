@@ -171,6 +171,7 @@ class ModelInfo:
     rope_scaling_factor: float | None = None
     expert_count: int | None = None
     expert_used_count: int | None = None
+    nextn_layers: int | None = None
     is_mmproj: bool = False
     error: str = ""
 
@@ -254,6 +255,7 @@ def read_gguf_info(path: Path) -> ModelInfo:
         info.rope_scaling_factor = _as_float(kv.get(f"{p}.rope.scaling.factor"))
         info.expert_count = _as_int(kv.get(f"{p}.expert_count"))
         info.expert_used_count = _as_int(kv.get(f"{p}.expert_used_count"))
+        info.nextn_layers = _as_int(kv.get(f"{p}.nextn_predict_layers"))
     except Exception as exc:  # noqa: BLE001 - surface parse errors in UI
         info.error = str(exc)
     return info
@@ -386,16 +388,21 @@ def suggest_ncmoe(
     *,
     extra_mib: float = 0.0,
 ) -> int:
-    """Rough -ncmoe value that moves enough weight to RAM to fit free VRAM."""
+    """Rough -ncmoe that just fits; lower values are faster, so do not pad it."""
     if vram_free_mib <= 0:
         return 0
     model_mib = model_size_bytes / (1024.0 * 1024.0)
-    free_mib = max(0.0, float(vram_free_mib) * 0.90 - extra_mib)
-    if model_mib <= free_mib or free_mib <= 0:
-        return 0
     layers = max(1, block_count or 40)
-    per_layer = model_mib / layers
-    return max(0, min(layers, int(math.ceil((model_mib - free_mib) / per_layer))))
+    # Only the MoE expert weights can move to the CPU, about 55% of the file
+    expert_mib = model_mib * 0.55
+    # Dense weights, KV cache and compute buffers stay on the GPU
+    fixed_mib = model_mib * 0.11 + extra_mib + 256.0
+    usable = float(vram_free_mib) * 0.95 - fixed_mib
+    if usable >= expert_mib:
+        return 0
+    per_layer = expert_mib / layers
+    n = int(math.ceil((expert_mib - usable) / per_layer))
+    return max(0, min(layers, n))
 
 
 # --------------------------------------------------------------------------
@@ -418,6 +425,10 @@ class LaunchOptions:
     flash_attn: str = "auto"  # auto | on | off
     ctk: str = ""  # KV cache type K, e.g. f16, q8_0, q4_0
     ctv: str = ""  # KV cache type V
+    mtp: bool = False  # built-in MTP head as draft (same model)
+    mtp_n_max: int = 2
+    mtp: bool = False  # built-in MTP head as draft (same model)
+    mtp_n_max: int = 2
     alias: str = ""
     api_key: str = ""
     use_mmproj: bool = True
@@ -452,6 +463,7 @@ def build_command(opts: LaunchOptions) -> list[str]:
             cmd += ["-c", str(opts.ctx)]
         cmd += _moe_args(opts)
         cmd += _attn_args(opts)
+        cmd += _spec_args(opts)
         cmd += ["-a", opts.alias.strip() or opts.model.path.stem]
         if opts.api_key:
             cmd += ["--api-key", opts.api_key]
@@ -465,6 +477,7 @@ def build_command(opts: LaunchOptions) -> list[str]:
         cmd += ["-c", str(opts.ctx)]
     cmd += _moe_args(opts)
     cmd += _attn_args(opts)
+    cmd += _spec_args(opts)
     if want_mmproj:
         cmd += ["-mm", str(mmproj)]
     if "--jinja" not in opts.extra_args and "--no-jinja" not in opts.extra_args:
@@ -493,6 +506,20 @@ def _attn_args(opts: LaunchOptions) -> list[str]:
     if opts.ctv:
         args += ["-ctv", opts.ctv]
     return args
+
+
+def _model_has_mtp(model: ModelRef) -> bool:
+    info = getattr(model, "_info", None)
+    return bool(getattr(info, "nextn_layers", None))
+
+
+def _spec_args(opts: LaunchOptions) -> list[str]:
+    if not opts.mtp or not _model_has_mtp(opts.model):
+        return []
+    return [
+        "--spec-type", "draft-mtp",
+        "--spec-draft-n-max", str(max(1, opts.mtp_n_max)),
+    ]
 
 
 def find_cli_bin(bin_dir: Path, mmproj: bool, preferred: str = "llama-completion") -> Path | None:

@@ -198,17 +198,23 @@ def suggest_ncmoe(
     model_size_bytes: int,
     block_count: int | None,
     vram_free_mib: int,
+    *,
+    extra_mib: float = 0.0,
 ) -> int:
-    """Rough -ncmoe value that moves enough weight to RAM to fit free VRAM."""
+    """Rough -ncmoe that just fits; lower values are faster, so do not pad it."""
     if vram_free_mib <= 0:
         return 0
     model_mib = model_size_bytes / (1024.0 * 1024.0)
-    free_mib = float(vram_free_mib) * 0.90
-    if model_mib <= free_mib:
-        return 0
     layers = max(1, block_count or 40)
-    per_layer = model_mib / layers
-    n = int(math.ceil((model_mib - free_mib) / per_layer))
+    # Only the MoE expert weights can move to the CPU, about 55% of the file
+    expert_mib = model_mib * 0.55
+    # Dense weights, KV cache and compute buffers stay on the GPU
+    fixed_mib = model_mib * 0.11 + extra_mib + 256.0
+    usable = float(vram_free_mib) * 0.95 - fixed_mib
+    if usable >= expert_mib:
+        return 0
+    per_layer = expert_mib / layers
+    n = int(math.ceil((expert_mib - usable) / per_layer))
     return max(0, min(layers, n))
 
 

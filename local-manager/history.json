@@ -7,6 +7,18 @@
       "mode": "web",
       "port": 9898,
       "ngl": 99,
+      "ncmoe": 14,
+      "fa": "on",
+      "ctk": "",
+      "ctv": "",
+      "mtp": true,
+      "ctx": 32768
+    },
+    {
+      "model": "/media/tjhexa/Acer/models/qwen3.5/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+      "mode": "web",
+      "port": 9898,
+      "ngl": 99,
       "ncmoe": 22,
       "fa": "on",
       "ctk": "q8_0",
@@ -127,13 +139,6 @@
     },
     {
       "model": "/home/tjhexa/development/llama.cpp/models/gpt-oss-20b-MXFP4.gguf",
-      "mode": "cli",
-      "port": 9898,
-      "ngl": 99,
-      "ctx": 0
-    },
-    {
-      "model": "/home/tjhexa/development/llama.cpp/models/Bonsai-27B-GGUF/Bonsai-27B-Q1_0.gguf",
       "mode": "cli",
       "port": 9898,
       "ngl": 99,

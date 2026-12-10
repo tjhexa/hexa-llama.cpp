@@ -34,6 +34,8 @@ class LaunchOptions:
     flash_attn: str = "auto"  # auto | on | off
     ctk: str = ""  # KV cache type K, e.g. f16, q8_0, q4_0
     ctv: str = ""  # KV cache type V
+    mtp: bool = False  # built-in MTP head as draft (same model)
+    mtp_n_max: int = 2
     alias: str = ""
     api_key: str = ""
     open_browser: bool = True
@@ -144,6 +146,7 @@ def build_command(opts: LaunchOptions) -> list[str]:
             cmd.extend(["-c", str(opts.ctx)])
         cmd.extend(_moe_args(opts))
         cmd.extend(_attn_args(opts))
+        cmd.extend(_spec_args(opts))
         alias = opts.alias.strip() or opts.model.path.stem
         cmd.extend(["-a", alias])
         if opts.api_key:
@@ -166,6 +169,7 @@ def build_command(opts: LaunchOptions) -> list[str]:
         cmd.extend(["-c", str(opts.ctx)])
     cmd.extend(_moe_args(opts))
     cmd.extend(_attn_args(opts))
+    cmd.extend(_spec_args(opts))
 
     if want_mmproj:
         if _cli_supports_mmproj(bin_path):
@@ -214,6 +218,21 @@ def _attn_args(opts: LaunchOptions) -> list[str]:
     if opts.ctv:
         args.extend(["-ctv", opts.ctv])
     return args
+
+
+def _model_has_mtp(model: Any) -> bool:
+    info = getattr(model, "info", None)
+    nextn = getattr(info, "nextn_layers", None)
+    return bool(nextn)
+
+
+def _spec_args(opts: LaunchOptions) -> list[str]:
+    if not opts.mtp or not _model_has_mtp(opts.model):
+        return []
+    return [
+        "--spec-type", "draft-mtp",
+        "--spec-draft-n-max", str(max(1, opts.mtp_n_max)),
+    ]
 
 
 def command_to_shell(cmd: list[str]) -> str:
@@ -335,6 +354,7 @@ def record_launch(hist: dict[str, Any], opts: LaunchOptions) -> dict[str, Any]:
             "fa": opts.flash_attn,
             "ctk": opts.ctk,
             "ctv": opts.ctv,
+            "mtp": opts.mtp,
             "ctx": opts.ctx,
         },
     )

@@ -25,6 +25,8 @@ DEFAULTS: dict[str, Any] = {
     "default_flash_attn": "auto",
     "default_ctk": "",
     "default_ctv": "",
+    "default_mtp": False,
+    "default_mtp_n_max": 2,
     "default_ctx": 0,
     "open_browser": True,
     "api_key": "",

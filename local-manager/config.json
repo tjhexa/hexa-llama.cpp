@@ -6,12 +6,15 @@
   "default_port": 9898,
   "default_host": "127.0.0.1",
   "default_ngl": 99,
-  "default_ctx": 0,
+  "default_ctx": 32768,
   "open_browser": true,
   "api_key": "",
   "alias": "",
   "extra_server_args": [],
   "extra_cli_args": [],
   "skip_mmproj": false,
-  "history_file": "history.json"
+  "history_file": "history.json",
+  "default_ncmoe": 0,
+  "default_mtp": true,
+  "default_mtp_n_max": 2
 }
