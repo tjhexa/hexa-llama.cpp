@@ -37,9 +37,9 @@ PYTHONPATH=local-manager-ui python3 -m llama_manager_ui
 | Tab | What it does |
 | --- | ----------- |
 | **Models** | Filterable list of `.gguf` files with quant/size/context/est. VRAM. Split models (`-00001-of-00002`) are listed once and sized by their total. Details pane shows arch, RoPE, MoE, shard count, mmproj. Buttons: load into Server tab, launch web, launch CLI, copy path. The launch buttons use the current Server tab options (`-ngl`, `-ncmoe`, `-c`, `-fa`, KV types), so tune once there. |
-| **Server** | Launch options (model, mode, `-ngl`, `-ncmoe`, `--cpu-moe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, `--load-mode`, `-c`, `-fa`, `-ctk`/`-ctv`, mmproj, MTP draft, host, port, alias, API key, extra args) with a live command preview. `-ncmoe` is prefilled from free VRAM when a MoE model does not fit, the MTP checkbox is enabled only for models that carry a nextn head, and a `model_presets` entry is applied when its model is selected. Start streams logs; health probe flips to **Ready** and enables **Open web UI**. Recent launches are one click away. |
+| **Server** | Launch options (model, mode, `-ngl`, `-ncmoe`, `--cpu-moe`, `--moe-cache-mib`, `--moe-cache-cpu-share`, `--load-mode`, `-c`, `-ub`, `-fa`, `-ctk`/`-ctv`, mmproj, MTP draft, host, port, alias, API key, extra args) with a live command preview. `-ncmoe` is prefilled from free VRAM when a MoE model does not fit, the MTP checkbox is enabled only for models that carry a nextn head, and a `model_presets` entry is applied when its model is selected. Start streams logs; health probe flips to **Ready** and enables **Open web UI**. Recent launches are one click away. |
 | **Build** | Controls for `pull-merge-build.sh` (upstream/target branch, CUDA arch, jobs, build dir, `--clean`). Streamed build log, Stop button, or **Open in terminal**. |
-| **Settings** | Edits `config.json`: `models_dir`, `bin_dir`, launch defaults (`default_ngl`, `default_ncmoe`, `default_cpu_moe`, `default_flash_attn`, `default_ctk`, `default_ctv`, `default_mtp`, `default_mtp_n_max`, `default_moe_cache_mib`, `default_moe_cache_cpu_share`, `default_load_mode`, `default_ctx`), the configured `model_presets`, browser, extra args. Saved to the active config file (`local-manager-ui/config.json` unless `--config` was given). |
+| **Settings** | Edits `config.json`: `models_dir`, `bin_dir`, launch defaults (`default_ngl`, `default_ncmoe`, `default_cpu_moe`, `default_flash_attn`, `default_ctk`, `default_ctv`, `default_mtp`, `default_mtp_n_max`, `default_moe_cache_mib`, `default_moe_cache_cpu_share`, `default_load_mode`, `default_ctx`, `default_ubatch`), the configured `model_presets`, browser, extra args. Saved to the active config file (`local-manager-ui/config.json` unless `--config` was given). |
 
 The header shows the page switcher, the current git branch/status, the active
 job with a **Stop** button (sends `SIGTERM` to the whole process group), and a
@@ -54,7 +54,7 @@ can be resized down to 420x300 or maximized without clipping controls.
 
 `model_presets` maps a GGUF file name (or a case-insensitive substring) to
 launch options applied when that model is selected in the Server tab or
-launched from the Models tab. Keys: `ngl`, `ncmoe`, `cpu_moe`, `ctx`,
+launched from the Models tab. Keys: `ngl`, `ncmoe`, `cpu_moe`, `ctx`, `ubatch`,
 `flash_attn`, `ctk`, `ctv`, `mtp`, `mtp_n_max`, `moe_cache_mib`,
 `moe_cache_cpu_share`, `load_mode`. Switching to a model without a preset
 resets those fields to the configured defaults.
@@ -63,6 +63,13 @@ resets those fields to the configured defaults.
 pinned host experts (`--load-mode none` or `mlock`): with mmap the same
 settings measured 78.5 t/s instead of 97.5 t/s on a Qwen4-35B-A3B IQ4_XS.
 Leave `--moe-cache-cpu-share` at 0.
+
+When a launch barely fits, `-ub` lowers the compute buffer size. Set it to 256
+(or 128) if the model loads but the first request runs out of VRAM.
+
+`extra_server_args` / `extra_cli_args` from Settings are applied before the
+Server tab Extra args field on every launch from either the Server or Models
+tab.
 
 ## Config and history
 

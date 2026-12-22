@@ -86,6 +86,7 @@ def load_config(path: Path | None = None) -> tuple[dict[str, Any], Path]:
         "default_host": "127.0.0.1",
         "default_ngl": 99,
         "default_ctx": 0,
+        "default_ubatch": 0,
         "open_browser": True,
         "api_key": "",
         "alias": "",
@@ -116,7 +117,7 @@ def model_preset(cfg: dict[str, Any], model_path: Path | str) -> dict[str, Any]:
 
 
 _PRESET_FIELDS = {
-    "ngl": int, "ncmoe": int, "cpu_moe": bool, "ctx": int,
+    "ngl": int, "ncmoe": int, "cpu_moe": bool, "ctx": int, "ubatch": int,
     "flash_attn": str, "ctk": str, "ctv": str,
     "mtp": bool, "mtp_n_max": int,
     "moe_cache_mib": int, "moe_cache_cpu_share": float, "load_mode": str,
@@ -138,6 +139,7 @@ def reset_preset_fields(opts: LaunchOptions, cfg: dict[str, Any]) -> LaunchOptio
         "ncmoe": cfg.get("default_ncmoe") or 0,
         "cpu_moe": cfg.get("default_cpu_moe") or False,
         "ctx": cfg.get("default_ctx") or 0,
+        "ubatch": cfg.get("default_ubatch") or 0,
         "flash_attn": cfg.get("default_flash_attn") or "auto",
         "ctk": cfg.get("default_ctk") or "",
         "ctv": cfg.get("default_ctv") or "",
@@ -147,6 +149,12 @@ def reset_preset_fields(opts: LaunchOptions, cfg: dict[str, Any]) -> LaunchOptio
         "moe_cache_cpu_share": cfg.get("default_moe_cache_cpu_share") or 0.0,
         "load_mode": cfg.get("default_load_mode") or "",
     })
+
+
+def apply_preset_reset(opts: LaunchOptions, preset: dict[str, Any],
+                       cfg: dict[str, Any]) -> LaunchOptions:
+    """Reset preset fields to config defaults, then apply the new preset."""
+    return apply_preset(reset_preset_fields(opts, cfg), preset)
 
 
 def load_history() -> dict[str, Any]:
@@ -470,6 +478,7 @@ class LaunchOptions:
     ncmoe: int = 0
     cpu_moe: bool = False
     ctx: int = 0
+    ubatch: int = 0  # -ub, 0 = llama.cpp default
     flash_attn: str = "auto"  # auto | on | off
     ctk: str = ""  # KV cache type K, e.g. f16, q8_0, q4_0
     ctv: str = ""  # KV cache type V
@@ -482,6 +491,14 @@ class LaunchOptions:
     api_key: str = ""
     use_mmproj: bool = True
     extra_args: list[str] = field(default_factory=list)
+
+
+def extra_args_for_mode(cfg: dict[str, Any], mode: str) -> list[str]:
+    key = "extra_server_args" if mode == "web" else "extra_cli_args"
+    raw = cfg.get(key)
+    if not isinstance(raw, list):
+        return []
+    return [str(x) for x in raw]
 
 
 def resolve_bin(bin_dir: Path, name: str) -> Path:
@@ -510,6 +527,7 @@ def build_command(opts: LaunchOptions) -> list[str]:
         ]
         if opts.ctx and opts.ctx > 0:
             cmd += ["-c", str(opts.ctx)]
+        cmd += _ubatch_args(opts)
         cmd += _moe_args(opts)
         cmd += _cache_args(opts)
         cmd += _attn_args(opts)
@@ -525,6 +543,7 @@ def build_command(opts: LaunchOptions) -> list[str]:
     cmd = [str(cli), "-m", model_path, "-ngl", str(opts.ngl)]
     if opts.ctx and opts.ctx > 0:
         cmd += ["-c", str(opts.ctx)]
+    cmd += _ubatch_args(opts)
     cmd += _moe_args(opts)
     cmd += _cache_args(opts)
     cmd += _attn_args(opts)
@@ -538,6 +557,12 @@ def build_command(opts: LaunchOptions) -> list[str]:
 
 def command_to_shell(cmd: list[str]) -> str:
     return " ".join(shlex.quote(c) for c in cmd)
+
+
+def _ubatch_args(opts: LaunchOptions) -> list[str]:
+    if opts.ubatch > 0:
+        return ["-ub", str(opts.ubatch)]
+    return []
 
 
 def _moe_args(opts: LaunchOptions) -> list[str]:
@@ -600,6 +625,33 @@ def find_cli_bin(bin_dir: Path, mmproj: bool, preferred: str = "llama-completion
 # --------------------------------------------------------------------------
 # server utilities
 # --------------------------------------------------------------------------
+
+@dataclass
+class ServerLogFlags:
+    oom: bool = False
+    moe_cache_oom: bool = False
+    mtp_oom: bool = False
+    ngl_blocked: bool = False
+
+
+def scan_server_log_line(flags: ServerLogFlags, line: str) -> None:
+    low = strip_ansi(line).lower()
+    alloc_fail = (
+        "out of memory" in low
+        or "unable to allocate" in low
+        or "cudamalloc failed" in low
+        or "failed to allocate" in low
+    )
+    # the h_nextn warning falls back to host memory; it is not fatal by itself
+    if alloc_fail and "extracting the h_nextn rows to host memory" not in low:
+        flags.oom = True
+    if "moe cache" in low and ("failed" in low or "unable" in low or "too small" in low):
+        flags.moe_cache_oom = True
+    if "failed to create mtp context" in low or "common_speculative_impl_draft_mtp" in low:
+        flags.mtp_oom = True
+    if "n_gpu_layers already set by user" in low:
+        flags.ngl_blocked = True
+
 
 def port_in_use(host: str, port: int) -> bool:
     check = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host

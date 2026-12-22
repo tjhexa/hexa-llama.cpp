@@ -255,10 +255,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._load_css()
         self.ai = 0  # idle-load cursor for model metadata
         self._models: list[core.ModelRef] = []
-        self._last_log_had_oom = False
-        self._last_log_moe_cache_oom = False
-        self._last_log_mtp_oom = False
-        self._last_log_ngl_blocked = False
+        self._log_flags = core.ServerLogFlags()
 
         self.stack = Adw.ViewStack()
         self.stack.set_vexpand(True)
@@ -507,10 +504,7 @@ class MainWindow(Adw.ApplicationWindow):
         log.line(f"$ {core.command_to_shell(cmd)}", "sys")
         self.set_status("server starting...", "lm-warn")
         self.server_view.set_running(True, url)
-        self._last_log_had_oom = False
-        self._last_log_moe_cache_oom = False
-        self._last_log_mtp_oom = False
-        self._last_log_ngl_blocked = False
+        self._log_flags = core.ServerLogFlags()
 
         self.app.job = core.spawn_job(
             cmd, mode="server", label="llama-server", cwd=core.REPO_ROOT,
@@ -523,16 +517,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_server_line(self, line: str) -> None:
         text = core.strip_ansi(line)
-        low = text.lower()
-        if ("out of memory" in low or "unable to allocate" in low
-                or "cudamalloc failed" in low or "failed to allocate" in low):
-            self._last_log_had_oom = True
-        if "moe cache" in low:
-            self._last_log_moe_cache_oom = True
-        if "mtp context" in low or "speculative_init_result" in low:
-            self._last_log_mtp_oom = True
-        if "n_gpu_layers already set by user" in low:
-            self._last_log_ngl_blocked = True
+        core.scan_server_log_line(self._log_flags, text)
         self.server_view.log.append_line(text)
 
     def _on_server_done(self, code: int) -> None:
@@ -545,26 +530,27 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             self.server_view.log.line(f"server exited with code {code}", "err")
             opts = self.last_opts
-            if self._last_log_moe_cache_oom:
+            flags = self._log_flags
+            if flags.moe_cache_oom:
                 cache = opts.moe_cache_mib if opts else 0
                 self.server_view.log.line(
                     f"MoE expert cache did not fit: lower -moe-cache-mib (currently {cache} MiB) "
                     f"or raise -ncmoe (currently {opts.ncmoe if opts else '?'})",
                     "warn",
                 )
-            elif self._last_log_mtp_oom:
+            elif flags.mtp_oom and flags.oom:
                 self.server_view.log.line(
                     "MTP draft context did not fit: disable MTP draft, lower -c, "
                     "or lower -moe-cache-mib",
                     "warn",
                 )
-            elif self._last_log_had_oom:
+            elif flags.oom:
                 self.server_view.log.line(
                     "out of VRAM: raise -ncmoe, lower -c, lower -moe-cache-mib, "
                     "or disable the mmproj",
                     "warn",
                 )
-            if self._last_log_ngl_blocked:
+            if flags.ngl_blocked:
                 self.server_view.log.line(
                     "llama.cpp could not auto-fit because -ngl is set explicitly; "
                     "lower -ngl to free VRAM",
@@ -974,10 +960,10 @@ class ModelsView(Gtk.Box):
             opts.model = model
             if opts.alias and opts.alias == server_model.stem:
                 opts.alias = ""
-            extra_key = "extra_server_args" if mode == "web" else "extra_cli_args"
-            opts.extra_args = [str(x) for x in (self.win.cfg.get(extra_key) or [])]
             preset = core.model_preset(self.win.cfg, model.path)
             if preset:
+                if server_model is not model and self.win.server_view._preset_keys:
+                    return core.apply_preset_reset(opts, preset, self.win.cfg)
                 return core.apply_preset(opts, preset)
             if server_model is not model and self.win.server_view._preset_keys:
                 # the Server tab still holds another model's preset values
@@ -1006,7 +992,7 @@ class ModelsView(Gtk.Box):
             alias=str(self.win.cfg.get("alias", "")),
             api_key=str(self.win.cfg.get("api_key", "")),
             use_mmproj=not bool(self.win.cfg.get("skip_mmproj", False)),
-            extra_args=[str(x) for x in (self.win.cfg.get("extra_server_args") or [])],
+            extra_args=core.extra_args_for_mode(self.win.cfg, mode),
         )
 
     def _on_launch_web(self, *_: Any) -> None:
@@ -1025,7 +1011,6 @@ class ModelsView(Gtk.Box):
         except ValueError:
             self.win._warn("Select a model first.")
             return
-        opts.extra_args = [str(x) for x in (self.win.cfg.get("extra_cli_args") or [])]
         self.win.show_page("server")
         self.win.run_cli(opts)
 
@@ -1080,7 +1065,11 @@ class ServerView(Gtk.Box):
         self.ncmoe = _spin_row("MoE layers on CPU (-ncmoe)", 0, 999, 1, "0 = experts on GPU")
         self.cpu_moe = _switch_row("All MoE experts on CPU (--cpu-moe)")
         self.ctx = _spin_row("Context (-c)", 0, 10_000_000, 512, "0 = model default")
-        for row in (self.ngl, self.ncmoe, self.cpu_moe, self.ctx):
+        self.ubatch = _spin_row(
+            "Micro-batch (-ub)", 0, 8192, 32,
+            "0 = default (512); lower it to reduce VRAM use",
+        )
+        for row in (self.ngl, self.ncmoe, self.cpu_moe, self.ctx, self.ubatch):
             memory_group.add(row)
         prefs.add(memory_group)
 
@@ -1148,7 +1137,10 @@ class ServerView(Gtk.Box):
         _set_combo_values(self.load_mode, ["default", "none", "mmap", "mlock", "dio"], "default")
         advanced_group.add(self.load_mode)
 
-        self.extra = _entry_row("Extra args", "extra args, space separated")
+        self.extra = _entry_row(
+            "Extra args",
+            "extra args, space separated (appended after extra_server_args/extra_cli_args)",
+        )
         advanced_group.add(self.extra)
         prefs.add(advanced_group)
 
@@ -1247,8 +1239,8 @@ class ServerView(Gtk.Box):
         self.seed_defaults()
 
     def _connect_preview_signals(self) -> None:
-        for row in (self.ngl, self.ncmoe, self.ctx, self.port, self.mtp_n_max,
-                    self.moe_cache_mib, self.moe_cache_cpu_share):
+        for row in (self.ngl, self.ncmoe, self.ctx, self.ubatch, self.port,
+                    self.mtp_n_max, self.moe_cache_mib, self.moe_cache_cpu_share):
             row.connect("notify::value", lambda *_: self._update_preview())
         for row in (self.host, self.alias, self.ctk, self.ctv, self.extra):
             row.connect("changed", lambda *_: self._update_preview())
@@ -1264,6 +1256,7 @@ class ServerView(Gtk.Box):
         self.ncmoe.set_value(int(cfg.get("default_ncmoe", 0) or 0))
         self.cpu_moe.set_active(bool(cfg.get("default_cpu_moe", False)))
         self.ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
+        self.ubatch.set_value(int(cfg.get("default_ubatch", 0) or 0))
         _set_combo_values(self.flash_attn, ["auto", "on", "off"],
                           str(cfg.get("default_flash_attn") or "auto"))
         self.ctk.set_text(str(cfg.get("default_ctk") or ""))
@@ -1337,7 +1330,7 @@ class ServerView(Gtk.Box):
         current = self._collect_opts("web")
         if current is None:
             return
-        self.apply_options(core.apply_preset(current, preset))
+        self.apply_options(core.apply_preset_reset(current, preset, self.win.cfg))
 
     def _reset_preset_fields(self) -> None:
         cfg = self.win.cfg
@@ -1346,6 +1339,7 @@ class ServerView(Gtk.Box):
         self.ncmoe.set_value(int(cfg.get("default_ncmoe", 0) or 0))
         self.cpu_moe.set_active(bool(cfg.get("default_cpu_moe", False)))
         self.ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
+        self.ubatch.set_value(int(cfg.get("default_ubatch", 0) or 0))
         _set_combo_values(self.flash_attn, ["auto", "on", "off"],
                           str(cfg.get("default_flash_attn") or "auto"))
         self.ctk.set_text(str(cfg.get("default_ctk") or ""))
@@ -1411,6 +1405,7 @@ class ServerView(Gtk.Box):
         self.ncmoe.set_value(opts.ncmoe)
         self.cpu_moe.set_active(opts.cpu_moe)
         self.mtp.set_active(opts.mtp)
+        self.ubatch.set_value(opts.ubatch)
         self.mtp_n_max.set_value(opts.mtp_n_max)
         self.moe_cache_mib.set_value(opts.moe_cache_mib)
         self.moe_cache_cpu_share.set_value(opts.moe_cache_cpu_share)
@@ -1431,7 +1426,7 @@ class ServerView(Gtk.Box):
         model = self._current_model()
         if model is None:
             return None
-        extra = self.extra.get_text().split()
+        extra = core.extra_args_for_mode(self.win.cfg, mode) + self.extra.get_text().split()
         load_mode = _combo_values(self.load_mode)
         return core.LaunchOptions(
             mode=mode,
@@ -1445,6 +1440,7 @@ class ServerView(Gtk.Box):
             ncmoe=int(self.ncmoe.get_value()),
             cpu_moe=self.cpu_moe.get_active(),
             ctx=int(self.ctx.get_value()),
+            ubatch=int(self.ubatch.get_value()),
             flash_attn=_combo_values(self.flash_attn) or "auto",
             ctk=self.ctk.get_text().strip(),
             ctv=self.ctv.get_text().strip(),
@@ -1745,6 +1741,8 @@ class SettingsView(Gtk.Box):
         defaults.add(self.default_ngl)
         self.default_ctx = _spin_row("default_ctx", 0, 10_000_000, 512)
         defaults.add(self.default_ctx)
+        self.default_ubatch = _spin_row("default_ubatch", 0, 8192, 32)
+        defaults.add(self.default_ubatch)
         self.default_ncmoe = _spin_row("default_ncmoe", 0, 999, 1)
         defaults.add(self.default_ncmoe)
         self.default_cpu_moe = _switch_row("default_cpu_moe")
@@ -1851,6 +1849,7 @@ class SettingsView(Gtk.Box):
         self.default_port.set_value(int(cfg.get("default_port", 9898) or 9898))
         self.default_ngl.set_value(int(cfg.get("default_ngl", 99) or 99))
         self.default_ctx.set_value(int(cfg.get("default_ctx", 0) or 0))
+        self.default_ubatch.set_value(int(cfg.get("default_ubatch", 0) or 0))
         self.default_ncmoe.set_value(int(cfg.get("default_ncmoe", 0) or 0))
         self.default_cpu_moe.set_active(bool(cfg.get("default_cpu_moe", False)))
         _set_combo_values(self.default_flash_attn, ["auto", "on", "off"],
@@ -1894,6 +1893,7 @@ class SettingsView(Gtk.Box):
             ),
             "default_load_mode": _combo_values(self.default_load_mode),
             "default_ctx": int(self.default_ctx.get_value()),
+            "default_ubatch": int(self.default_ubatch.get_value()),
             "open_browser": self.open_browser.get_active(),
             "skip_mmproj": self.skip_mmproj.get_active(),
             "extra_server_args": self.extra_server.get_text().split(),
@@ -1911,6 +1911,7 @@ class SettingsView(Gtk.Box):
         self.status.set_tooltip_text(self.status.get_text())
         self.win.set_status("settings saved", "lm-ok")
         self.win.toast("Settings saved")
+        self.win.server_view._update_preview()
         self.win.refresh_models()
 
     def _on_reload(self, *_: Any) -> None:
@@ -1921,6 +1922,7 @@ class SettingsView(Gtk.Box):
         self.status.set_text(f"reloaded from {path}")
         self.status.set_tooltip_text(self.status.get_text())
         self.win.toast("Settings reloaded")
+        self.win.server_view._update_preview()
         self.win.refresh_models()
 
 
