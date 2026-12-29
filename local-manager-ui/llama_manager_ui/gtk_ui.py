@@ -34,7 +34,131 @@ def idle(fn: Callable[[], None]) -> None:
 # small widget helpers
 # --------------------------------------------------------------------------
 
-def _combo_values(row: Adw.ComboRow) -> str:
+class DropdownRow(Adw.ActionRow):
+    """Dropdown row that shows full item text in both the row and its popup."""
+
+    __gtype_name__ = "LMDropdownRow"
+
+    selected = GObject.Property(type=int, default=-1)
+
+    def __init__(self, title: str) -> None:
+        super().__init__(title=title)
+        self._values: list[str] = []
+        self._model = Gtk.StringList.new([])
+        self._item_rows: list[Gtk.ListBoxRow] = []
+        self._item_checks: list[Gtk.Image] = []
+        self.set_activatable(True)
+        self.connect("activated", lambda *_: self._popover.popup())
+
+        self._popover = Gtk.Popover()
+        self._popover.set_parent(self)
+        self._popover.connect("closed", self._on_popover_closed)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        outer.set_margin_top(6)
+        outer.set_margin_bottom(6)
+        outer.set_margin_start(6)
+        outer.set_margin_end(6)
+
+        self._search = Gtk.SearchEntry()
+        self._search.set_placeholder_text("Filter")
+        self._search.connect("search-changed", self._on_search)
+        outer.append(self._search)
+
+        self._list = Gtk.ListBox()
+        self._list.set_selection_mode(Gtk.SelectionMode.NONE)
+        self._list.set_show_separators(True)
+        self._list.connect("row-activated", self._on_row_activated)
+        self._scroll = Gtk.ScrolledWindow()
+        self._scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._scroll.set_max_content_height(420)
+        self._scroll.set_propagate_natural_height(True)
+        self._scroll.set_child(self._list)
+        outer.append(self._scroll)
+        self._popover.set_child(outer)
+
+        arrow = Gtk.Image(icon_name="pan-down-symbolic")
+        arrow.add_css_class("dim-label")
+        self.add_suffix(arrow)
+
+    def get_model(self) -> Gtk.StringList:
+        return self._model
+
+    def set_values(self, values: list[str]) -> None:
+        self._values = list(values)
+        self._model = Gtk.StringList.new(self._values)
+        self._search.set_text("")
+        for row in list(self._list):
+            self._list.remove(row)
+        self._item_rows = []
+        self._item_checks = []
+
+        layout = self.create_pango_layout("")
+        widest = 0
+        for index, value in enumerate(self._values):
+            layout.set_text(value, -1)
+            widest = max(widest, layout.get_pixel_size()[0])
+            row = Gtk.ListBoxRow()
+            row.set_activatable(True)
+            row.set_name(str(index))
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            box.set_margin_start(6)
+            box.set_margin_end(6)
+            box.set_margin_top(3)
+            box.set_margin_bottom(3)
+            label = Gtk.Label(label=value or "(default)", xalign=0.0)
+            label.set_ellipsize(Pango.EllipsizeMode.NONE)
+            label.set_wrap(True)
+            label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            label.set_hexpand(True)
+            label.set_tooltip_text(value)
+            box.append(label)
+            check = Gtk.Image(icon_name="object-select-symbolic")
+            check.set_visible(False)
+            box.append(check)
+            row.set_child(box)
+            self._list.append(row)
+            self._item_rows.append(row)
+            self._item_checks.append(check)
+
+        self._search.set_visible(len(self._values) > 6)
+        self._scroll.set_size_request(min(900, max(200, widest + 100)), -1)
+        self._sync_selected()
+
+    def get_selected(self) -> int:
+        return self.selected
+
+    def set_selected(self, index: int) -> None:
+        if index != self.selected:
+            self.selected = index
+        self._sync_selected()
+
+    def _sync_selected(self) -> None:
+        index = self.selected
+        text = self._values[index] if 0 <= index < len(self._values) else ""
+        self.set_subtitle(text or "(none)")
+        if len(text) > 40:
+            self.set_tooltip_text(text)
+            self._tooltip_owned = True
+        elif getattr(self, "_tooltip_owned", False):
+            self.set_tooltip_text(None)
+            self._tooltip_owned = False
+        for i, check in enumerate(self._item_checks):
+            check.set_visible(i == index)
+
+    def _on_row_activated(self, _list: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
+        self.set_selected(int(row.get_name()))
+        self._popover.popdown()
+
+    def _on_search(self, _entry: Gtk.SearchEntry) -> None:
+        query = self._search.get_text().casefold()
+        for row, value in zip(self._item_rows, self._values):
+            row.set_visible(not query or query in value.casefold())
+
+    def _on_popover_closed(self, _popover: Gtk.Popover) -> None:
+        self._search.set_text("")
+
+
+def _combo_values(row: DropdownRow) -> str:
     model = row.get_model()
     index = row.get_selected()
     if model is None or index < 0 or index >= model.get_n_items():
@@ -42,8 +166,8 @@ def _combo_values(row: Adw.ComboRow) -> str:
     return model.get_string(index)
 
 
-def _set_combo_values(row: Adw.ComboRow, values: list[str], value: str = "") -> None:
-    row.set_model(Gtk.StringList.new(values))
+def _set_combo_values(row: DropdownRow, values: list[str], value: str = "") -> None:
+    row.set_values(values)
     selected = values.index(value) if value in values else 0
     row.set_selected(selected)
 
@@ -81,6 +205,11 @@ def _add_suggestion_menu(row: Adw.EntryRow, values: list[str]) -> None:
     for value in values:
         btn = Gtk.Button(label=value or "(default)")
         btn.add_css_class("flat")
+        btn.set_tooltip_text(value or "(default)")
+        label = btn.get_child()
+        if isinstance(label, Gtk.Label):
+            label.set_ellipsize(Pango.EllipsizeMode.NONE)
+            label.set_wrap(True)
         btn.connect("clicked", lambda _b, v=value: (row.set_text(v), popover.popdown()))
         box.append(btn)
     popover.set_child(box)
@@ -1050,11 +1179,11 @@ class ServerView(Gtk.Box):
         prefs.set_vexpand(True)
 
         model_group = Adw.PreferencesGroup(title="Model")
-        self.model_row = Adw.ComboRow(title="Model")
+        self.model_row = DropdownRow(title="Model")
         self.model_row.connect("notify::selected", self._on_model_changed)
         model_group.add(self.model_row)
 
-        self.mode_row = Adw.ComboRow(title="Mode")
+        self.mode_row = DropdownRow(title="Mode")
         _set_combo_values(self.mode_row, ["server", "cli"], "server")
         self.mode_row.connect("notify::selected", lambda *_: self._update_preview())
         model_group.add(self.mode_row)
@@ -1074,7 +1203,7 @@ class ServerView(Gtk.Box):
         prefs.add(memory_group)
 
         attn_group = Adw.PreferencesGroup(title="Attention and KV cache")
-        self.flash_attn = Adw.ComboRow(title="Flash attention (-fa)")
+        self.flash_attn = DropdownRow(title="Flash attention (-fa)")
         _set_combo_values(self.flash_attn, ["auto", "on", "off"], "auto")
         attn_group.add(self.flash_attn)
 
@@ -1130,7 +1259,7 @@ class ServerView(Gtk.Box):
         )
         advanced_group.add(self.moe_cache_cpu_share)
 
-        self.load_mode = Adw.ComboRow(title="Load mode (--load-mode)")
+        self.load_mode = DropdownRow(title="Load mode (--load-mode)")
         self.load_mode.set_tooltip_text(
             "none/mlock keep host experts pinned, which the in-graph MoE cache needs"
         )
@@ -1280,7 +1409,8 @@ class ServerView(Gtk.Box):
         self._loading_models = True
         try:
             self._paths = [str(m.path) for m in models]
-            self.model_row.set_model(Gtk.StringList.new([m.name for m in models]))
+            names = [m.name for m in models]
+            self.model_row.set_values(names)
             if models:
                 index = self._paths.index(last_model) if last_model in self._paths else 0
                 self.model_row.set_selected(index)
@@ -1750,7 +1880,7 @@ class SettingsView(Gtk.Box):
         prefs.add(defaults)
 
         attention = Adw.PreferencesGroup(title="Attention and MTP")
-        self.default_flash_attn = Adw.ComboRow(title="default_flash_attn")
+        self.default_flash_attn = DropdownRow(title="default_flash_attn")
         _set_combo_values(self.default_flash_attn, ["auto", "on", "off"], "auto")
         attention.add(self.default_flash_attn)
         self.default_ctk = _entry_row("default_ctk")
@@ -1772,7 +1902,7 @@ class SettingsView(Gtk.Box):
             "default_moe_cache_cpu_share", 0.0, 1.0, 0.05, digits=2
         )
         cache.add(self.default_moe_cache_cpu_share)
-        self.default_load_mode = Adw.ComboRow(title="default_load_mode")
+        self.default_load_mode = DropdownRow(title="default_load_mode")
         _set_combo_values(self.default_load_mode, ["", "none", "mmap", "mlock", "dio"], "")
         cache.add(self.default_load_mode)
         prefs.add(cache)
