@@ -209,9 +209,16 @@ export async function parseFilesToMessageExtras(
 					});
 				} else {
 					console.warn(`File ${file.name} appears to be binary and will be skipped`);
+					toast.error(
+						`Skipped "${file.name}": binary files (for example .xlsx) cannot be read as text. Save it as .csv or .txt (UTF-8) and attach it again.`,
+						{ duration: 8000 }
+					);
 				}
 			} catch (error) {
 				console.error(`Failed to read file ${file.name}:`, error);
+				toast.error(
+					`Failed to read "${file.name}": ${error instanceof Error ? error.message : String(error)}`
+				);
 			}
 		}
 	}
